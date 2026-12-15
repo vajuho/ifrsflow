@@ -35,7 +35,7 @@ def balance(val23, val24):
             edgar_fact(val24, "2024-12-31", A24, FILED24)]
 
 
-def payload(ifrs=None, **override):
+def payload(ifrs=None, dei=None, **override):
     """Two years of a full set of statements; a 4:1 share split in 2024.
     `override` replaces US-GAAP tags (None removes one); `ifrs` adds ifrs-full tags."""
     usd = {
@@ -74,6 +74,8 @@ def payload(ifrs=None, **override):
     if shares is not None:
         facts["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": shares}}
     out = {"cik": 1, "entityName": "Test Corp", "facts": {"us-gaap": facts}}
+    if dei:
+        out["facts"]["dei"] = dei
     if ifrs:
         out["facts"]["ifrs-full"] = {tag: {"units": {"USD": v}} for tag, v in ifrs.items()}
     return out
@@ -81,12 +83,12 @@ def payload(ifrs=None, **override):
 
 @pytest.fixture
 def export(tmp_path):
-    def run(prices: str | None = None, ifrs=None, **override):
+    def run(prices: str | None = None, ifrs=None, dei=None, **override):
         con = init_db(":memory:")
         company = Company(company_id="cik:1", name="Test Corp", cik="1", ticker="TEST",
                           accounting_standard="US-GAAP")
         upsert_company(con, company)
-        upsert_rows(con, normalize_edgar(payload(ifrs, **override), "cik:1"))
+        upsert_rows(con, normalize_edgar(payload(ifrs, dei, **override), "cik:1"))
         run.con, run.company = con, company
         csv_path = None
         if prices:
@@ -354,3 +356,128 @@ def test_financial_liabilities_fill_only_the_untagged_side(export):
     bal = rows(values["Balance sheet"])
     assert bal["Interest-bearing debt"][3].value == pytest.approx((244 + 60 + 25) / 1e6)
     assert not any(str(k).startswith("of which current financial") for k in bal)
+
+
+
+def test_market_cap_uses_shares_outstanding_kone_2024(export):
+    """KONE's Q4 2024 bulletin: 529,395,860 shares less 11,867,752 treasury shares,
+    B share closing price EUR 47.00, market capitalisation EUR 24,324 million. The
+    weighted diluted count (net income 951.3 / EPS 1.84 = 517.0 million) gives 24,300,
+    so only the period-end basis matches the published figure."""
+    prices = "fiscal_year,price,currency,source,retrieved\n2024,47.00,USD,test,2025-01-02\n"
+    cover = [edgar_fact(517_528_108, "2025-01-31", A24, FILED24)]
+    _, values = export(prices, shares=flow(515e6, 517.0e6),
+                       dei={"EntityCommonStockSharesOutstanding": {"units": {"shares": cover}}})
+    cf = rows(values["Cash flow"])
+    assert cf["Shares outstanding after year end (millions)"][3].value == \
+        pytest.approx(517.528108)
+    assert rows(values["Valuation"])["Market capitalisation"][3].value == \
+        pytest.approx(24_324, abs=0.5)
+
+
+# KONE 31 Dec 2024, MEUR, from the consolidated statement of financial position and
+# note 5.4 of KONE's Annual Review 2024 (filings.xbrl.org/2138001CNF45JP5XZK38/2024-12-31/
+# ESEF/FI/1/KONE-2024-12-31-en): loans 700.5 non-current and 145.1 current (leases
+# included), employee benefits 141.4 (liability) and 15.0 (asset), deposits and loan
+# receivables 1,223.0, cash 576.0, total equity 2,893.1. KONE reports interest-bearing
+# net debt of -831.2 and gearing of -28.7%.
+KONE_2024 = {"NoncurrentFinancialLiabilities": 700.5, "OtherCurrentFinancialLiabilities": 145.1,
+             "NoncurrentRecognisedLiabilitiesDefinedBenefitPlan": 141.4,
+             "RecognisedAssetsDefinedBenefitPlan": 15.0, "OtherCurrentFinancialAssets": 1223.0}
+
+
+def test_net_debt_follows_kone(export):
+    _, values = export(
+        LongTermDebtNoncurrent=None, LongTermDebtCurrent=None, CommercialPaper=None,
+        CashAndCashEquivalentsAtCarryingValue=balance(1, 576.0e6),
+        StockholdersEquity=balance(1, 2893.1e6),
+        ifrs={tag: balance(1, v * 1e6) for tag, v in KONE_2024.items()})
+    bal = rows(values["Balance sheet"])
+    net_debt = bal["Net debt"][3].value
+    assert net_debt == pytest.approx(700.5 + 145.1 + 141.4 - 15.0 - 576.0 - 1223.0)  # -827.0
+    # KONE also nets non-current loans receivable of 4.4 (note 5.4), which its filing
+    # does not tag, so the workbook is 4.2 above the reported -831.2.
+    assert abs(net_debt - -831.2) < 4.4 + 0.2
+    assert bal["Current deposits, loan receivables and investments"][3].value == 1223.0
+    assert rows(values["Valuation"])["Net debt"][3].value == pytest.approx(net_debt)
+    assert rows(values["Ratios"])["Net gearing"][3].value == pytest.approx(-0.286, abs=0.001)
+
+
+def test_pension_surplus_is_not_subtracted(export):
+    # Nokia 31 Dec 2024 (EUR millions, Nokia's ESEF annual report): defined-benefit
+    # assets 6,932 exceed liabilities of 2,083; current financial investments 1,661.
+    _, values = export(ifrs={
+        "NoncurrentRecognisedLiabilitiesDefinedBenefitPlan": balance(1, 2083e6),
+        "NoncurrentRecognisedAssetsDefinedBenefitPlan": balance(1, 6932e6),
+        "CurrentInvestments": balance(1, 1661e6)})
+    net_debt = rows(values["Balance sheet"])["Net debt"][3].value
+    assert net_debt == pytest.approx((550 + 60 + 25 - 150) / 1e6 - 1661)
+
+
+def test_us_filer_net_debt_is_debt_minus_cash(export):
+    _, values = export()
+    bal = rows(values["Balance sheet"])
+    assert bal["Net debt"][3].value == pytest.approx((550 + 60 + 25 - 150) / 1e6)
+    assert not any("pension" in str(k) or "deposits" in str(k) for k in bal)
+
+
+def missing_row(values):
+    val = values["Valuation"]
+    row = next(r for r in val.iter_rows(min_row=5)
+               if r[0].value == "Missing inputs (why a value is blank)")
+    return [c.value or "" for c in row[2:]]
+
+
+def test_missing_inputs_name_what_is_blank(export):
+    _, values = export()  # no prices at all
+    notes = missing_row(values)
+    assert notes[0] == "no year-end share price"
+    assert notes[2] == "no latest share price"
+    summary = [c.value for c in values["Summary"]["A"] if isinstance(c.value, str)]
+    assert "Blank because: no latest share price" in summary
+
+
+def test_missing_inputs_follow_the_data(export):
+    prices = ("fiscal_year,price,currency,source,retrieved\n2023,20,USD,t,2024-01-02\n"
+              "2024,25,EUR,t,2025-01-02\nlatest,30,USD,t,2025-03-01\n")
+    _, values = export(prices, DepreciationDepletionAndAmortization=None,
+                       eps=flow(4.0, -1.0, restated23=1.0))
+    fy23, fy24, latest = missing_row(values)
+    assert fy23 == "no EBITDA: depreciation and amortisation not reported (EV/EBITDA)"
+    assert fy24 == ("no FX rate for the EUR price; EPS ≤ 0 (P/E left blank); no EBITDA: "
+                    "depreciation and amortisation not reported (EV/EBITDA)")
+    assert latest.startswith("EPS ≤ 0")
+
+
+def test_nothing_missing_gives_no_note(export, tmp_path):
+    prices = ("fiscal_year,price,currency,source,retrieved\n2023,20,USD,t,2024-01-02\n"
+              "2024,25,USD,t,2025-01-02\nlatest,30,USD,t,2025-03-01\n")
+    _, values = export(prices)
+    assert missing_row(values) == ["", "", ""]
+    missing = {}
+    (tmp_path / "p.csv").write_text(prices)
+    export_company(export.con, export.company, tmp_path / "again.xlsx",
+                   prices_csv=tmp_path / "p.csv", missing=missing)
+    assert missing == {}
+
+
+def test_company_specific_debt_tag_is_named(tmp_path, xbrl_json_payload):
+    from datetime import date
+
+    from ifrsflow.normalize import annual_rows, xbrl_json_facts
+    # Neste tags its borrowings only with its own concepts (ESEF annual report 2024)
+    tag = "NES:NonCurrentPortionOfNonCurrentBondsIssuedLongtermBorrowingsAndNonCurrentLeaseLiabilities"
+    xbrl_json_payload["facts"]["x1"] = {"value": "4362000000", "dimensions": {
+        "concept": tag, "entity": "scheme:LEI", "period": "2025-01-01T00:00:00",
+        "unit": "iso4217:EUR"}}
+    con = init_db(":memory:")
+    company = Company(company_id="lei:X", name="Test Oyj", lei="X")
+    upsert_company(con, company)
+    upsert_rows(con, annual_rows(xbrl_json_facts(xbrl_json_payload, "esef:x",
+                                                 date(2025, 3, 1)), "lei:X", "esef"))
+    missing = {}
+    export_company(con, company, tmp_path / "t.xlsx", missing=missing)
+    assert f"interest-bearing debt only in company-specific tags ({tag})" in missing["2024"]
+    assert "no cash figure" in missing["2024"]
+    bal = rows(load_workbook(tmp_path / "t.xlsx", data_only=True)["Balance sheet"])
+    assert bal["Interest-bearing debt"][2].value in (None, "")  # never used as debt

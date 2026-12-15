@@ -24,6 +24,7 @@ import xlsxwriter
 from xlsxwriter.utility import xl_col_to_name, xl_rowcol_to_cell
 
 from ifrsflow.models import Company
+from ifrsflow.normalize import COMPANY_DEBT, is_company_specific
 from ifrsflow.xlformula import Evaluator, XLError
 
 log = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ FIN_LIABILITY_SIDES = {"fin_liab_noncurrent": ["debt_noncurrent", "debt_total"],
                                             "short_term_borrowings"]}
 FIN_LIABILITIES = list(FIN_LIABILITY_SIDES)
 DEBT_COMPONENTS = [*BORROWINGS, *FIN_LIABILITIES, "lease_noncurrent", "lease_current"]
+# Netted in net debt where reported (ifrs-full tags only, see normalize.ITEMS).
+NET_DEBT_ITEMS = ["deposits", "pension_liability", "pension_asset"]
 
 
 def pt_to_px(pt: float) -> int:
@@ -99,6 +102,13 @@ COMPONENT_LABELS = {
                           "borrowings tagged)"),
                          "josta lyhytaikaiset rahoitusvelat (vuodet ilman lainatietoa)"),
 }
+NET_DEBT_LABELS = {
+    "deposits": ("Current deposits, loan receivables and investments",
+                 "Lyhytaikaiset talletukset, lainasaamiset ja sijoitukset"),
+    "pension_liability": ("Defined-benefit pension liabilities", "Eläkevelvoitteet"),
+    "pension_asset": ("Defined-benefit pension assets", "Eläkesaamiset"),
+}
+NET_DEBT_ROW = ("net_debt", "Net debt", "Nettovelka", "total_light")
 BALANCE_ROWS = [
     ("cash", "Cash and cash equivalents", "Rahavarat", ""),
     ("inventories", "Inventories", "Vaihto-omaisuus", ""),
@@ -122,6 +132,10 @@ CASHFLOW_ROWS = [
     ("eps_diluted", "Diluted EPS", "Tulos/osake (laimennettu)", ""),
     ("dividends_per_share", "Dividend per share", "Osinko/osake", ""),
     ("shares_diluted_avg", "Diluted shares (millions)", "Osakkeiden määrä, laimennettu (milj.)", ""),
+    ("shares_outstanding", "Shares outstanding after year end (millions)",
+     "Ulkona olevat osakkeet tilikauden jälkeen (milj.)", ""),
+    ("market_cap_shares", "Shares for market cap (millions)",
+     "Markkina-arvon osakemäärä (milj.)", "helper"),
     ("eps_next", "Diluted EPS as shown in next year's report",
      "Tulos/osake seuraavan vuoden raportissa", "helper"),
     ("split_factor", "Share-split factor (today's shares per share then)",
@@ -301,12 +315,11 @@ RATIO_LIST = [
           "Kaikki velat, myös korottomat (saadut ennakot, ostovelat), suhteessa omaan pääomaan. "
           "Ei ole velkaantumisaste (gearing): katso Nettovelkaantumisaste."),
     Ratio("net_gearing", LV, "Net gearing", "Nettovelkaantumisaste (gearing)", PCT,
-          lambda c: (f"({c.r('interest_bearing_debt')}-{c.r('cash')})/{c.r('total_equity')}",
-                     [c.r("interest_bearing_debt"), c.r("cash"), c.r("total_equity")]),
-          "(Interest-bearing debt − Cash) / Total equity",
-          "(Korollinen vieras pääoma − rahavarat) / Oma pääoma",
-          "Interest-bearing debt net of cash, relative to equity: the usual meaning of "
-          "gearing. Negative = net cash.",
+          _div("net_debt", "total_equity"),
+          "Net debt (Balance sheet) / Total equity",
+          "Nettovelka (tase) / Oma pääoma",
+          "Interest-bearing debt net of cash, deposits and pension items, relative to "
+          "equity: the usual meaning of gearing. Negative = net cash.",
           "Korolliset velat vähennettynä rahavaroilla suhteessa omaan pääomaan; tavallinen "
           "velkaantumisaste. Negatiivinen = nettokassa."),
     Ratio("revenue_growth", G, "Revenue growth", "Liikevaihdon kasvu-%", PCT, _growth("revenue"),
@@ -366,15 +379,18 @@ VALUATION_LIST = [
           "Closing price at the fiscal year end (Latest column: the latest price).",
           "Päätöskurssi tilikauden lopussa (Latest-sarake: viimeisin kurssi)."),
     Ratio("market_cap", MV, "Market capitalisation", "Markkina-arvo", AMT,
-          lambda c: (f"{c.price}*{c.r('shares_diluted_avg')}",
-                     [c.price, c.r("shares_diluted_avg")]),
-          "Share price × Diluted shares (millions)", "Osakekurssi × laimennettu osakemäärä (milj.)",
+          lambda c: (f"{c.price}*{c.r('market_cap_shares')}",
+                     [c.price, c.r("market_cap_shares")]),
+          "Share price × Shares for market cap (millions): shares outstanding, else diluted "
+          "shares", "Osakekurssi × ulkona olevat osakkeet (tai laimennettu osakemäärä) (milj.)",
           "What the stock market values the company's equity at.",
           "Mihin osakemarkkinat arvostavat yhtiön oman pääoman."),
     Ratio("net_debt", MV, "Net debt", "Nettovelka", AMT,
-          lambda c: (f"{c.r('interest_bearing_debt')}-{c.r('cash')}",
-                     [c.r("interest_bearing_debt"), c.r("cash")]),
-          "Interest-bearing debt − Cash", "Korollinen vieras pääoma − rahavarat",
+          lambda c: (c.r("net_debt"), [c.r("net_debt")]),
+          "Net debt from the Balance sheet: Interest-bearing debt + net pension deficit − "
+          "Cash − current deposits, loan receivables and investments",
+          "Nettovelka taseelta: korollinen vieras pääoma + eläkevaje − rahavarat − "
+          "lyhytaikaiset talletukset ja lainasaamiset",
           "Debt left if all cash were used to repay it. Negative = net cash.",
           "Velka, joka jää, jos kaikki rahavarat käytetään lainojen maksuun. "
           "Negatiivinen = nettokassa."),
@@ -512,12 +528,32 @@ DERIVED_DEFINITIONS = [
      "lyhytaikaisia lainoja ei ole merkitty, niiden sijaan saman puolen rahoitusvelat"),
      "Debt that carries interest. The components are listed under it on the Balance sheet.",
      "Velka, josta maksetaan korkoa. Erittely on taseessa rivin alla."),
+    ("Net debt", "Nettovelka",
+     ("Interest-bearing debt + MAX(0, Pension liabilities − Pension assets) − Cash − "
+      "Current deposits, loan receivables and investments; items not reported count as 0. "
+      "Blank if interest-bearing debt or cash is blank"),
+     ("Korollinen vieras pääoma + MAX(0, eläkevelvoitteet − eläkesaamiset) − rahavarat − "
+      "lyhytaikaiset talletukset, lainasaamiset ja sijoitukset"),
+     ("Follows how IFRS filers such as KONE report it. Only ifrs-full tags are read for the "
+      "deposit and pension items, so for US filers net debt is debt − cash. A net pension "
+      "surplus is not subtracted. Deposits may come from the broader 'other current "
+      "financial assets' tag (see the Sources sheet)."),
+     ("Kuten IFRS-yhtiöt (esim. KONE) sen raportoivat. Eläkeylijäämää ei vähennetä.")),
     ("Diluted shares", "Osakkeiden määrä, laimennettu",
      "As reported; where not reported, Net income / Diluted EPS",
      "Raportoitu; jos ei raportoitu, tilikauden tulos / laimennettu tulos per osake",
-     ("Average number of shares including dilution, used for market capitalisation. The "
-      "calculated count is accurate to the rounding of EPS."),
-     "Laimennettu keskimääräinen osakemäärä, jolla markkina-arvo lasketaan."),
+     ("Average number of shares including dilution. Market capitalisation uses it only when "
+      "the shares outstanding are not reported. The calculated count is accurate to the "
+      "rounding of EPS."),
+     ("Laimennettu keskimääräinen osakemäärä; markkina-arvo käyttää sitä, jos ulkona olevien "
+      "osakkeiden määrää ei ole raportoitu.")),
+    ("Shares outstanding", "Ulkona olevat osakkeet",
+     ("As reported on the annual report's cover page (date in the Sources sheet), excluding "
+      "treasury shares"), "Vuosiraportin kansilehdeltä, ilman omia osakkeita",
+     ("The count market capitalisation is based on, as companies calculate it themselves. "
+      "Reported a few weeks after the year end, so buybacks in those weeks are already "
+      "deducted. Blank for most ESEF filers, which do not tag it."),
+     "Osakemäärä, jolla markkina-arvo lasketaan, kuten yhtiöt itse laskevat sen."),
     ("Share-split factor", "Osakesplit-kerroin",
      ("Product, from this year on, of (EPS as first reported / the same EPS in the next "
      "year's report), where that ratio is within 5% of a split ratio (2, 2.5, 3, 4, ... or 1/n)"),
@@ -894,6 +930,17 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
                   or list(comps.values()))
         return f'IF(COUNT({",".join(needed)})=0,"",{"+".join(terms)})', [], '""'
 
+    def net_debt(j):
+        ibd, cash = r("interest_bearing_debt", j), r("cash", j)
+        expr = f"{ibd}-{cash}"
+        rows = book.rows[BALANCE]
+        if "pension_liability" in rows:  # net deficit only; a surplus is not cash
+            pa = f"-N({r('pension_asset', j)})" if "pension_asset" in rows else ""
+            expr += f"+MAX(0,N({r('pension_liability', j)}){pa})"
+        if "deposits" in rows:
+            expr += f"-N({r('deposits', j)})"
+        return expr, [ibd, cash], '""'
+
     def shares_diluted_avg(j):
         """Where the share count is not tagged: net income / diluted EPS."""
         if data.years[j] in data.values.get("shares_diluted_avg", {}):
@@ -925,8 +972,12 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
         "ebitda": lambda j: (f"{r('operating_income', j)}+{r('depreciation_amortization', j)}",
                              [r("operating_income", j), r("depreciation_amortization", j)], '""'),
         "interest_bearing_debt": interest_bearing_debt,
+        "net_debt": net_debt,
         "total_liabilities": total_liabilities,
         "shares_diluted_avg": shares_diluted_avg,
+        "market_cap_shares": lambda j: (
+            (f'IF(COUNT({r("shares_outstanding", j)})=1,{r("shares_outstanding", j)},'
+             f'{r("shares_diluted_avg", j)})'), [], '""'),
         "free_cash_flow": lambda j: (f"{r('operating_cash_flow', j)}-{r('capex', j)}",
                                      [r("operating_cash_flow", j), r("capex", j)], '""'),
         "split_factor": split_factor,
@@ -1159,6 +1210,9 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
              f'rate on the Market data sheet.","Price as of "&IF(COUNT({md}F{m})=1,TEXT({md}F{m},"yyyy-mm-dd"),'
              f'"(date not given)")&", source: "&{md}E{m}))',
              italic=True, font_color=GREY, font_size=8)
+    gaps = f"'{VALUATION}'!{latest_col}{book.rows[VALUATION]['missing_inputs']}"
+    book.put(s, after_value + 1, 1, f'=IF({gaps}="","","Blank because: "&{gaps})',
+             italic=True, font_color="#9C2A00", font_size=8)
 
     # chart data (H:I), formulas into the statements
     book.style(s, 1, range(8, 10), bg_color=LIGHT)
@@ -1280,8 +1334,54 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
     book.style(s, 2, range(1, 10), bottom=2, bottom_color=NAVY)
 
 
+def _company_debt_tag(data: CompanyData, fy: int) -> str | None:
+    """The company-specific tag that holds the year's borrowings, if any."""
+    return next((row[5] for row in data.sources
+                 if row[0] == fy and row[2] == COMPANY_DEBT), None)
+
+
+def _missing_inputs(book: Book, data: CompanyData, ctx: Ctx, price_key: str, fy: int) -> str:
+    """A formula listing the inputs a blank valuation ratio lacks in this column, built
+    from the cells themselves, so it follows prices typed into the workbook too."""
+    m = book.rows[MARKET][price_key]
+    price, ccy, converted = (f"'{MARKET}'!{c}{m}" for c in "CDH")
+    when = "latest" if price_key == "latest" else "year-end"
+
+    def blank(key):
+        return f"COUNT({ctx.r(key)})<1"
+
+    tag = _company_debt_tag(data, fy)
+    if tag is None:
+        debt = "no interest-bearing debt tagged"
+    elif is_company_specific(tag):
+        debt = f"interest-bearing debt only in company-specific tags ({tag})"
+    else:
+        debt = f"borrowings only partly tagged ({tag}), so not summed"
+    eps, ebitda = ctx.r("eps_diluted"), ctx.r("ebitda")
+    parts = [
+        (f'IF(COUNT({price})<1,"; no {when} share price",'
+        f'IF(COUNT({converted})<1,"; no FX rate for the "&{ccy}&" price",""))'),
+        (f'IF({blank("eps_diluted")},"; no diluted EPS (P/E, earnings yield)",'
+        f'IF({eps}<=0,"; EPS ≤ 0 (P/E left blank)",""))'),
+        (f'IF({blank("market_cap_shares")},"; no share count (market cap, EV, P/B, P/S, '
+        f'yields)","")'),
+        f'IF({blank("interest_bearing_debt")},"; {debt} (net debt, EV)","")',
+        f'IF({blank("cash")},"; no cash figure (net debt, EV)","")',
+        (f'IF({blank("ebitda")},"; no EBITDA: "&IF({blank("operating_income")},'
+        f'"operating income","depreciation and amortisation")&" not reported (EV/EBITDA)",'
+        f'IF({ebitda}<=0,"; EBITDA ≤ 0 (EV/EBITDA left blank)",""))'),
+        f'IF({blank("dividends_per_share")},"; no dividend per share (dividend yield)","")',
+        f'IF({blank("equity_parent")},"; no equity of owners of parent (P/B)","")',
+        f'IF({blank("free_cash_flow")},"; no free cash flow (FCF yield)","")',
+    ]
+    return f"=MID({'&'.join(parts)},3,999)"
+
+
 def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
-                   years: int = 10, prices_csv: Path | None = None) -> Path:
+                   years: int = 10, prices_csv: Path | None = None,
+                   missing: dict | None = None) -> Path:
+    """Write the workbook. If `missing` is given, it receives {column: missing inputs}
+    for each Valuation column with a blank input."""
     data = load_company(con, company.company_id, years)
     if not data.years:
         raise LookupError(f"No stored figures for {company.name}")
@@ -1308,7 +1408,9 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
                 if any(fy in data.values.get(k, {}) for fy in data.years)]
     components = [(k, *COMPONENT_LABELS[k], "component") for k in reported]
     at = [row[0] for row in BALANCE_ROWS].index("interest_bearing_debt") + 1
-    balance_rows = BALANCE_ROWS[:at] + components + BALANCE_ROWS[at:]
+    netted = [(k, *NET_DEBT_LABELS[k], "") for k in NET_DEBT_ITEMS
+              if any(fy in data.values.get(k, {}) for fy in data.years)]
+    balance_rows = BALANCE_ROWS[:at] + components + netted + [NET_DEBT_ROW] + BALANCE_ROWS[at:]
     for sheet, rows in ((INCOME, INCOME_ROWS), (BALANCE, balance_rows), (CASHFLOW, CASHFLOW_ROWS)):
         for i, (key, *_) in enumerate(rows):
             book.rows[sheet][key] = 5 + i
@@ -1344,11 +1446,29 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
                  "is missing, usually the share price. Latest = latest price with the latest "
                  "fiscal year's figures.",
                  [*data.years, latest_label], contexts)
+    gap_row = max(book.rows[VALUATION].values()) + 2
+    book.rows[VALUATION]["missing_inputs"] = gap_row
+    book.put(VALUATION, gap_row, 1, "Missing inputs (why a value is blank)", bold=True,
+             valign="top")
+    book.put(VALUATION, gap_row, 2, "Puuttuvat lähtötiedot", italic=True, font_color=GREY,
+             valign="top")
+    keys = [str(fy) for fy in data.years] + ["latest"]
+    fys = [*data.years, data.years[-1]]
+    for j, (ctx_j, key, fy) in enumerate(zip(contexts, keys, fys)):
+        book.put(VALUATION, gap_row, 3 + j, _missing_inputs(book, data, ctx_j, key, fy),
+                 text_wrap=True, valign="top", font_size=8, font_color="#9C2A00")
+    book.ws[VALUATION].set_row(gap_row - 1, 120)
 
     _definitions(book)
     _sources(book, data)
     _summary(book, company, data, latest_col=xl_col_to_name(2 + len(data.years)))
     book.ws[SUMMARY].activate()
+    if missing is not None:
+        headers = [*map(str, data.years), "latest"]
+        for j, header in enumerate(headers):
+            text = book.value(VALUATION, gap_row, 3 + j)
+            if isinstance(text, str) and text:
+                missing[header] = text
     errors = book.close()
     if errors:
         raise RuntimeError(f"formula errors in the workbook: {errors[:5]}")

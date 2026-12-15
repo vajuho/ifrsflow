@@ -42,6 +42,8 @@ ifrsflow fetch --offline AAPL             # re-normalize from data/raw/ without 
 ifrsflow show AAPL                        # latest figures, in millions
 ifrsflow show AAPL --as-of 2020-01-01     # only figures filed on or before that date
 ifrsflow excel AAPL                       # write exports/AAPL.xlsx
+ifrsflow prices AAPL                      # fill prices/AAPL.csv from EODHD (needs EODHD_API_KEY)
+ifrsflow prices KONE --symbol KNEBV.HE    # the same with the listing given
 ifrsflow update-tickers                   # refresh SEC's ticker-to-CIK list
 ```
 
@@ -87,7 +89,15 @@ Line items and ratio definitions are labelled in both English and Finnish.
 
 Every derived value is an Excel formula, saved together with its computed result so
 that file previews also show the numbers. A value whose inputs are missing is left
-blank.
+blank. The last row of the Valuation sheet, "Missing inputs", says per column what is
+blank and which ratios it affects: no share price for that year, no FX rate, no diluted
+EPS (or EPS ≤ 0), no share count, no interest-bearing debt or cash, no EBITDA (and
+which part), no dividend per share, no equity or free cash flow. It is a formula over
+the same cells, so it updates when a price is typed into the workbook. When a filing
+tags its borrowings only with its own extension concepts (Neste), or tags only part of
+them (Volvo: bonds issued, but not its other loans), the note names the tag; such
+amounts are never counted as debt, because a partial sum would mislead. The Summary repeats the note for the
+latest price, and `ifrsflow excel` prints it.
 
 ### Share prices
 
@@ -107,7 +117,49 @@ fiscal_year,fiscal_year_end,price,currency,source,retrieved,fx_rate
 latest,,123.45,EUR,Nasdaq Helsinki closing price,2026-12-14,1.05
 ```
 
-The values above only illustrate the format. `fiscal_year_end` is for reference and
+The values above only illustrate the format.
+
+#### Prices from EODHD
+
+`ifrsflow prices <company>` fills the prices file from
+[EOD Historical Data](https://eodhd.com) with the closing price as traded (EODHD's
+`close`, not the split- and dividend-adjusted `adjusted_close`) on each fiscal year
+end, or the last trading day before it, and the latest close. Set `EODHD_API_KEY` in
+`.env` (see `.env.example`). EODHD's terms allow personal use only and forbid
+redistributing the data, so keep the prices files and `data/raw/eodhd/` to yourself.
+
+- Rows with a price that did not come from EODHD were entered by hand and are never
+  changed. Rows from an earlier run are refreshed. To keep your own value in a row
+  filled by EODHD, change its `source`.
+- A year the API returns no close for stays blank; nothing is estimated. The free plan
+  covers about one year of history, so older years need prices entered by hand.
+- Splits come from EODHD's splits endpoint. A split after the latest annual report is
+  written to `split_since_report` on the `latest` row. A fiscal year with a split
+  between its year end and the filing of its annual report is left blank, because the
+  report's per-share figures are already on the new share basis.
+- Each run makes two calls (closes and splits), three if the ticker has to be looked
+  up. The free plan allows 20 a day; calls are counted per day in
+  `data/raw/eodhd/usage.json` and refused over the limit.
+- The listing: the SEC ticker on the US exchange for US filers reporting in USD (a
+  foreign filer's SEC ticker is usually an ADR and is refused). For other companies,
+  the ISIN through EODHD's search, or, without an ISIN, the company name on the home
+  exchange through [OpenFIGI](https://www.openfigi.com/api) (free, no key). Mapped
+  home exchanges, each checked against both services: Helsinki (`.HE`, EUR),
+  Stockholm (`.ST`, SEK), Copenhagen (`.CO`, DKK) and Oslo (`.OL`, NOK). OpenFIGI
+  writes share-class tickers without a hyphen (`NOVOB`); EODHD writes them `NOVO-B.CO`
+  in Stockholm and Copenhagen and `KNEBV.HE` in Helsinki. For a share class in Oslo, or
+  any other country, pass `--symbol` in EODHD format, with `--currency` outside these
+  exchanges (e.g. `--symbol NESTE.HE`, `--symbol XYZ.PA --currency EUR`). The symbol found is stored as the company's ticker and shown on the
+  Summary; the export file names then follow it (`prices/KNEBV.HE.csv`), but a prices
+  file named after the company is still used if it exists.
+- Several share classes: when the name search finds more than one listing (Volvo:
+  VOLVA, VOLVB and Volvo Cars' VOLCARB; Carlsberg: CARLA and CARLB), the command stops
+  and asks for `--symbol`, because the choice is yours. Use a class whose price matches
+  the per-share figures: the filing's EPS is per share of all classes together when
+  they share profits equally, so use the most-traded listed class (check the
+  exchange's turnover statistics) with the total share count. When only one class is
+  listed (KONE's B share, Novo Nordisk's B share), that one is found automatically and
+  the unlisted class is valued at its price, as KONE does itself. `fiscal_year_end` is for reference and
 is not read. Semicolon-separated files with decimal commas, as saved by Excel in a
 Finnish locale, are also accepted.
 
@@ -125,6 +177,14 @@ share-split factor row on the Cash flow sheet restates them on the current share
 basis for the growth calculations. When a filing does not tag the diluted share count,
 it is calculated as net income / diluted EPS, which is accurate to the rounding of EPS
 (a note on the Sources sheet lists those years).
+
+Market cap is the share price times the shares outstanding (excluding treasury shares)
+from the annual report's cover page, the way companies calculate it themselves. US
+filers report this count a few weeks after the year end. Where it is not reported, as
+for most ESEF filers, the diluted share count is used instead; it is an average over the
+year, so after large buybacks it overstates the year-end count (Apple FY2020: 17,528
+million diluted against 17,002 million outstanding, 3%). For KONE it gives a market cap
+0.1% below the company's own figure.
 
 ## Design
 
@@ -177,10 +237,23 @@ it is calculated as net income / diluted EPS, which is accurate to the rounding 
   In a year when a company tags no non-current (or current) borrowings, the
   non-current (or current) financial liabilities are counted as interest-bearing debt
   instead, and are listed under it on the Balance sheet. They can include items such as
-  derivative liabilities.
-- Net debt and net gearing subtract only cash and cash equivalents. Companies that also
-  net short-term deposits and loan receivables in their own figures (KONE does) report
-  lower net debt than the workbook.
+  derivative liabilities. Checked: KONE's financial liabilities equal its loans
+  (including leases) in its own net debt; Nokia's other current financial liabilities
+  (derivatives) are ignored because Nokia tags its current borrowings. Neste tags its
+  borrowings only with its own extension tags, so its debt and net debt are blank.
+- Net debt = interest-bearing debt + net pension deficit (defined-benefit liabilities −
+  assets, if positive) − cash − current deposits, loan receivables and investments,
+  following how IFRS filers such as KONE report it. The pension and deposit items are
+  read from ifrs-full tags only, so for US filers net debt is debt − cash (Apple's own
+  "net cash" also counts its marketable securities). A net pension surplus (Nokia) is
+  not subtracted. Deposits fall back to the broader "other current financial assets"
+  tag (KONE) and then to "current financial assets" (Equinor's current financial
+  investments); the Sources sheet shows the tag used. Companies that leave pensions out
+  of their own net debt (Equinor, Nokia) report less than the workbook when they have
+  a pension deficit: Equinor 2025, 11,888 against 13,857 here (pension deficit 1,969). Items a
+  filing does not tag are missing: KONE's non-current loans receivable (EUR 4.4
+  million in 2024) are not tagged, so its net debt is EUR 4.2 million above the
+  reported -831.2.
 - When a filer reports no total liabilities, the balance sheet check can only compare
   total assets with total liabilities and equity, and it is recorded as a skip.
 - Tickers map to the CIK in SEC's current ticker file. After a holding-company

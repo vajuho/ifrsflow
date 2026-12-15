@@ -1,6 +1,8 @@
 import json
 from datetime import date
 
+import pytest
+
 from ifrsflow.models import RawFiling
 from ifrsflow.normalize import (
     _oim_date,
@@ -104,3 +106,18 @@ def test_interim_report_is_not_annual(xbrl_json_payload):
         "concept": "ifrs-full:Revenue", "entity": "scheme:LEI", "unit": "iso4217:EUR",
         "period": "2024-01-01T00:00:00/2024-07-01T00:00:00"}}}}
     assert not is_annual_report(h1)
+
+
+@pytest.mark.parametrize("tag,is_debt", [
+    ("NES:CurrentPortionOfNonCurrentBondsIssuedShortTermBorrowingsAndCurrentLeaseLiabilities",
+     True),  # Neste 2024
+    ("kone:SharesAndOtherNonCurrentAssets", False),
+    ("kone:ChangeInDepositsAndLoanReceivablesNet", False),
+    ("abc:LoansReceivable", False),
+    ("abc:InterestExpenseOnBorrowings", False),
+    ("ifrs-full:NoncurrentBorrowings", False),  # has its own item
+    ("ifrs-full:NoncurrentPortionOfNoncurrentBondsIssued", True),  # Volvo 2024, unused
+])
+def test_other_debt_tags(tag, is_debt):
+    from ifrsflow.normalize import is_other_debt_tag
+    assert is_other_debt_tag(tag) is is_debt

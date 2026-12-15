@@ -1,5 +1,7 @@
 from datetime import date
 
+from conftest import edgar_fact
+
 from ifrsflow.models import Company
 from ifrsflow.normalize import normalize_edgar
 from ifrsflow.storage import init_db, upsert_company, upsert_rows, upsert_validation
@@ -94,3 +96,31 @@ def test_refetch_drops_filings_no_longer_produced(edgar_payload):
     checked = {r[0] for r in con.execute("SELECT filing_id FROM validation_results").fetchall()}
     assert filings == {kept}
     assert checked <= {kept}
+
+
+def test_latest_cash_ignores_restricted_cash_from_later_filing():
+    """Apple: the FY2020 10-K balance sheet shows cash of 38,016 at 2020-09-26; the
+    FY2022 10-K shows that date only in its cash flow statement, as cash including
+    restricted cash, 39,789. The balance-sheet figure must stay."""
+    k20, k22 = "0000320193-20-000096", "0000320193-22-000108"
+    ni = [edgar_fact(57411, "2020-09-26", k20, "2020-10-30", start="2019-09-29"),
+          edgar_fact(57411, "2020-09-26", k22, "2022-10-28", start="2019-09-29"),
+          edgar_fact(99803, "2022-09-24", k22, "2022-10-28", start="2021-09-26")]
+    payload = {"cik": 320193, "entityName": "Apple Inc.", "facts": {"us-gaap": {
+        "NetIncomeLoss": {"units": {"USD": ni}},
+        "CashAndCashEquivalentsAtCarryingValue": {"units": {"USD": [
+            edgar_fact(38016, "2020-09-26", k20, "2020-10-30"),
+            edgar_fact(23646, "2022-09-24", k22, "2022-10-28")]}},
+        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents": {"units": {"USD": [
+            edgar_fact(39789, "2020-09-26", k22, "2022-10-28"),
+            edgar_fact(24977, "2022-09-24", k22, "2022-10-28")]}},
+    }}}
+    con = init_db(":memory:")
+    upsert_company(con, Company(company_id="cik:320193", name="Apple Inc.", cik="320193"))
+    upsert_rows(con, normalize_edgar(payload, "cik:320193"))
+    cash = dict(con.execute("SELECT period_end, value FROM financials_latest "
+                            "WHERE item = 'cash'").fetchall())
+    assert cash == {date(2020, 9, 26): 38016, date(2022, 9, 24): 23646}
+    as_of = con.execute("SELECT value FROM financials_as_of(DATE '2023-01-01') "
+                        "WHERE item = 'cash' AND period_end = DATE '2020-09-26'").fetchone()
+    assert as_of == (38016,)

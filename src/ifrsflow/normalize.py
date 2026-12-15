@@ -155,6 +155,31 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "ifrs-full:CurrentFinancialLiabilities",
         "ifrs-full:OtherCurrentFinancialLiabilities",
     ]),
+    # Net debt items, the way IFRS filers such as KONE net them in their own figures.
+    # Only ifrs-full tags: US filers' own "net cash" figures differ too much to follow
+    # (Apple counts long-term marketable securities), so their net debt is unchanged.
+    # Current deposits, loan receivables and investments, subtracted from net debt.
+    # KONE tags its "Deposits and loan receivables" line as other current financial
+    # assets, Equinor its "current financial investments" as current financial assets
+    # (derivatives and receivables on their own lines); those broader tags come last
+    # (visible in source_tag).
+    "deposits": ("balance", [
+        "ifrs-full:ShorttermDepositsNotClassifiedAsCashEquivalents",
+        "ifrs-full:CurrentInvestments",
+        "ifrs-full:OtherCurrentFinancialAssets",
+        "ifrs-full:CurrentFinancialAssets",
+    ]),
+    # see COMPANY_DEBT below: filled from unused borrowing tags, never used as debt
+    "debt_other_tags": ("balance", []),
+    # Defined-benefit pension liabilities and assets; net debt adds the net deficit.
+    "pension_liability": ("balance", [
+        "ifrs-full:NoncurrentRecognisedLiabilitiesDefinedBenefitPlan",
+        "ifrs-full:RecognisedLiabilitiesDefinedBenefitPlan",
+    ]),
+    "pension_asset": ("balance", [
+        "ifrs-full:RecognisedAssetsDefinedBenefitPlan",
+        "ifrs-full:NoncurrentRecognisedAssetsDefinedBenefitPlan",
+    ]),
     "operating_cash_flow": ("cashflow", [
         "us-gaap:NetCashProvidedByUsedInOperatingActivities",
         "ifrs-full:CashFlowsFromUsedInOperatingActivities",
@@ -197,6 +222,44 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "ifrs-full:NumberOfSharesOutstanding",
     ]),
 }
+
+# Borrowings tagged only with tags the debt items do not use, such as a company's own
+# extension concepts (Neste's "NES:NonCurrentPortionOfNonCurrentBondsIssued...") or
+# standard tags for one kind of debt (Volvo's bonds issued, while its other loans are
+# untagged), are not counted as interest-bearing debt: the sum would be partial. They
+# are stored as this item so that the workbook can say why the debt is blank. The
+# value is the first such fact; the tag is in source_tag.
+COMPANY_DEBT = "debt_other_tags"
+STANDARD_PREFIXES = ("ifrs-full:", "us-gaap:", "dei:", "srt:")
+_DEBT_WORDS = re.compile(r"Borrowing|Loans|Debt|BondsIssued|LeaseLiabilit|InterestBearingLiabilit")
+_NOT_DEBT = re.compile(r"Receivable|Asset|Increase|Decrease|Change|Proceeds|Repayment|Payment|"
+                       r"Expense|Income|Cost|Interest(?!Bearing)")
+
+
+def is_company_specific(tag: str) -> bool:
+    return ":" in tag and not tag.startswith(STANDARD_PREFIXES)
+
+
+def is_other_debt_tag(tag: str) -> bool:
+    """A borrowing-type tag that no item uses."""
+    if ":" not in tag or tag.startswith("dei:") or TAG_TO_ITEMS.get(tag):
+        return False
+    local = tag.split(":", 1)[1]
+    return bool(_DEBT_WORDS.search(local)) and not _NOT_DEBT.search(local)
+
+
+def _items_for(tag: str) -> list[tuple[str, int]]:
+    items = TAG_TO_ITEMS.get(tag)
+    if items:
+        return items
+    return [(COMPANY_DEBT, 0)] if is_other_debt_tag(tag) else []
+
+
+# Tags that measure something broader than their item, used only for want of the
+# item's own tag. A later filing that shows a period only under one of these (Apple's
+# 10-Ks show older year-end cash only in the cash flow statement, including restricted
+# cash) must not replace the balance-sheet figure an earlier filing reported.
+SUBSTITUTE_TAGS = ("us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",)
 
 # Unit kind per item; everything else is an amount of money.
 UNIT_KINDS = {"eps_diluted": "per_share", "dividends_per_share": "per_share",
@@ -297,7 +360,7 @@ def xbrl_json_facts(payload: dict, filing_id: str, filed: date,
             continue
         tag, value = dims.get("concept"), fact.get("value")
         unit = _oim_unit(dims.get("unit", ""))
-        if tag not in TAG_TO_ITEMS or unit_kind(unit) is None or value is None:
+        if not _items_for(tag or "") or unit_kind(unit) is None or value is None:
             continue
         period = dims["period"]
         if "/" in period:
@@ -349,7 +412,7 @@ def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
         # main currency, then (cover page) the latest date, then the first fact.
         best: dict[tuple[date, str], tuple[tuple, Fact]] = {}
         for f in kept + cover:
-            for item, prio in TAG_TO_ITEMS[f.tag]:
+            for item, prio in _items_for(f.tag):
                 statement = ITEMS[item][0]
                 # guards against a tag listed under the wrong statement or unit
                 if unit_kind(f.unit) != UNIT_KINDS.get(item, "money"):
@@ -385,7 +448,7 @@ def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
 
 
 def _is_cover(tag: str) -> bool:
-    return any(ITEMS[item][0] == "cover" for item, _ in TAG_TO_ITEMS[tag])
+    return any(ITEMS[item][0] == "cover" for item, _ in _items_for(tag))
 
 
 def normalize_edgar(payload: dict, company_id: str) -> list[dict]:

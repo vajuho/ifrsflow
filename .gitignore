@@ -14,3 +14,5 @@ data/processed/*
 .idea
 exports/
 prices/
+# EODHD data may not be redistributed (personal use only)
+tests/fixtures/eodhd/
