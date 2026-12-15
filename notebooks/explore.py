@@ -1,9 +1,13 @@
+import os
 from pathlib import Path
-import requests
 
-HEADERS = {"User-Agent": "Your Name your.email@example.com"}
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+HEADERS = {"User-Agent": os.environ["SEC_USER_AGENT"]}
 CIK = "0000320193"  # Apple; CIK is zero-padded to 10 digits
-URL = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{CIK}.json"  # verify against SEC docs
+URL = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{CIK}.json"
 
 r = requests.get(URL, headers=HEADERS, timeout=30)
 r.raise_for_status()

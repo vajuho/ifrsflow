@@ -1,30 +1,417 @@
+"""Turn raw source payloads into canonical annual rows.
+
+The rules are listed in the README under "Normalization rules". In short: only
+annual reports, flows covering 350-380 days (52/53-week years in, quarters
+bundled into 10-Ks out), balances only at year-ends of the same filing, and
+every filing keeps its own figures, so restatements exist once per filing.
+"""
 from __future__ import annotations
 
-# Starter mapping from taxonomy tags to canonical item names. Extend and verify
-# against real data: companies use different tags for the same concept.
-TAG_MAP: dict[str, str] = {
-    # us-gaap
-    "Revenues": "revenue",
-    "RevenueFromContractWithCustomerExcludingAssessedTax": "revenue",
-    "SalesRevenueNet": "revenue",
-    "NetIncomeLoss": "net_income",
-    "Assets": "total_assets",
-    "Liabilities": "total_liabilities",
-    "StockholdersEquity": "total_equity",
-    # ifrs-full
-    "Revenue": "revenue",
-    "ProfitLoss": "net_income",
-    "Equity": "total_equity",
+import json
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+
+from ifrsflow.models import RawFiling
+from ifrsflow.sources.esef import filed_date as esef_filed_date
+from ifrsflow.sources.esef import select_filings
+
+# item -> (statement, tags in priority order)
+ITEMS: dict[str, tuple[str, list[str]]] = {
+    # income statement
+    "revenue": ("income", [
+        "us-gaap:Revenues",
+        "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+        "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax",
+        "us-gaap:SalesRevenueNet",
+        "us-gaap:SalesRevenueGoodsNet",
+        "ifrs-full:Revenue",
+        "ifrs-full:RevenueFromContractsWithCustomers",
+    ]),
+    "cost_of_revenue": ("income", [
+        "us-gaap:CostOfRevenue",
+        "us-gaap:CostOfGoodsAndServicesSold",
+        "us-gaap:CostOfGoodsSold",
+        "ifrs-full:CostOfSales",
+    ]),
+    "gross_profit": ("income", ["us-gaap:GrossProfit", "ifrs-full:GrossProfit"]),
+    "operating_income": ("income", [
+        "us-gaap:OperatingIncomeLoss",
+        "ifrs-full:ProfitLossFromOperatingActivities",
+    ]),
+    "pretax_income": ("income", [
+        "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+        "ifrs-full:ProfitLossBeforeTax",
+    ]),
+    "income_tax": ("income", [
+        "us-gaap:IncomeTaxExpenseBenefit",
+        "ifrs-full:IncomeTaxExpenseContinuingOperations",
+    ]),
+    # attributable to owners of the parent; falls back to total profit when the
+    # filer does not split out non-controlling interests (check source_tag)
+    "net_income": ("income", [
+        "us-gaap:NetIncomeLoss",
+        "ifrs-full:ProfitLossAttributableToOwnersOfParent",
+        "us-gaap:ProfitLoss",
+        "ifrs-full:ProfitLoss",
+    ]),
+    # balance sheet
+    "total_assets": ("balance", ["us-gaap:Assets", "ifrs-full:Assets"]),
+    "current_assets": ("balance", [
+        "us-gaap:AssetsCurrent",
+        "ifrs-full:CurrentAssets",
+        # excludes assets held for sale; some filers (e.g. Nokia from 2023) tag only this
+        "ifrs-full:CurrentAssetsOtherThanAssetsOrDisposalGroupsClassifiedAsHeldForSaleOrAsHeldForDistributionToOwners",
+    ]),
+    "cash": ("balance", [
+        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+        "us-gaap:CashAndDueFromBanks",  # banks
+        "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+        "ifrs-full:CashAndCashEquivalents",
+    ]),
+    "total_liabilities": ("balance", ["us-gaap:Liabilities", "ifrs-full:Liabilities"]),
+    "current_liabilities": ("balance", [
+        "us-gaap:LiabilitiesCurrent",
+        "ifrs-full:CurrentLiabilities",
+        "ifrs-full:CurrentLiabilitiesOtherThanLiabilitiesIncludedInDisposalGroupsClassifiedAsHeldForSale",
+    ]),
+    # including non-controlling interests, so that A = L + E holds
+    "total_equity": ("balance", [
+        "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+        "ifrs-full:Equity",
+        "us-gaap:StockholdersEquity",
+    ]),
+    "equity_parent": ("balance", [
+        "us-gaap:StockholdersEquity",
+        "ifrs-full:EquityAttributableToOwnersOfParent",
+    ]),
+    # mezzanine equity, reported between liabilities and equity
+    "temporary_equity": ("balance", [
+        "us-gaap:TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
+        "us-gaap:TemporaryEquityCarryingAmountAttributableToParent",
+        "us-gaap:TemporaryEquityValueExcludingAdditionalPaidInCapital",
+        "us-gaap:RedeemableNoncontrollingInterestEquityCarryingAmount",
+    ]),
+    "total_liabilities_and_equity": ("balance", [
+        "us-gaap:LiabilitiesAndStockholdersEquity",
+        "ifrs-full:EquityAndLiabilities",
+    ]),
+    "depreciation_amortization": ("income", [
+        "us-gaap:DepreciationDepletionAndAmortization",
+        "us-gaap:DepreciationAndAmortization",
+        "us-gaap:DepreciationAmortizationAndAccretionNet",
+        "ifrs-full:DepreciationAndAmortisationExpense",
+        "ifrs-full:DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
+        "ifrs-full:AdjustmentsForDepreciationAndAmortisationExpense",
+        # depreciation only, no amortisation (e.g. Nokia); visible in source_tag
+        "ifrs-full:AdjustmentsForDepreciationExpense",
+        # includes impairment losses (e.g. Novo Nordisk); visible in source_tag
+        "ifrs-full:AdjustmentsForDepreciationAndAmortisationExpenseAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
+    ]),
+    "interest_expense": ("income", [
+        "us-gaap:InterestExpense",
+        "us-gaap:InterestExpenseNonoperating",
+        "us-gaap:InterestExpenseDebt",
+        "ifrs-full:FinanceCosts",
+        "ifrs-full:InterestExpense",
+    ]),
+    "inventories": ("balance", ["us-gaap:InventoryNet", "ifrs-full:Inventories"]),
+    # Interest-bearing debt is summed from these components in the workbook.
+    # "NoncurrentBorrowings"/"CurrentBorrowings" are kept for filers with custom
+    # taxonomies; the ifrs-full names follow them.
+    "debt_noncurrent": ("balance", [
+        "us-gaap:LongTermDebtNoncurrent",
+        "us-gaap:LongTermDebtAndCapitalLeaseObligations",  # includes finance leases (KO)
+        "ifrs-full:NoncurrentBorrowings",
+        "ifrs-full:NoncurrentPortionOfNoncurrentBorrowings",
+        "ifrs-full:LongtermBorrowings",
+    ]),
+    "debt_current": ("balance", [
+        "us-gaap:LongTermDebtCurrent",
+        "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
+        "ifrs-full:CurrentBorrowings",
+        "ifrs-full:CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
+        "ifrs-full:CurrentPortionOfLongtermBorrowings",
+    ]),
+    "debt_total": ("balance", [
+        "us-gaap:LongTermDebt",
+        "us-gaap:LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+    ]),  # used only without the split above
+    "commercial_paper": ("balance", ["us-gaap:CommercialPaper"]),
+    "short_term_borrowings": ("balance", [
+        "us-gaap:ShortTermBorrowings",
+        "ifrs-full:ShorttermBorrowings",
+    ]),
+    "lease_noncurrent": ("balance", ["ifrs-full:NoncurrentLeaseLiabilities"]),
+    "lease_current": ("balance", ["ifrs-full:CurrentLeaseLiabilities"]),
+    "operating_cash_flow": ("cashflow", [
+        "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+        "ifrs-full:CashFlowsFromUsedInOperatingActivities",
+    ]),
+    "capex": ("cashflow", [
+        "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+        "ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
+        # includes intangibles and other non-current assets (e.g. Nokia)
+        "ifrs-full:PurchaseOfPropertyPlantAndEquipmentIntangibleAssetsOtherThanGoodwillInvestmentPropertyAndOtherNoncurrentAssets",
+    ]),
+    "dividends_paid": ("cashflow", [
+        "us-gaap:PaymentsOfDividends",
+        "us-gaap:PaymentsOfDividendsCommonStock",
+        "ifrs-full:DividendsPaidClassifiedAsFinancingActivities",
+    ]),
+    "share_buybacks": ("cashflow", [
+        "us-gaap:PaymentsForRepurchaseOfCommonStock",
+        "ifrs-full:PaymentsToAcquireOrRedeemEntitysShares",
+    ]),
+    "eps_diluted": ("pershare", [
+        "us-gaap:EarningsPerShareDiluted",
+        "ifrs-full:DilutedEarningsPerShare",
+        "ifrs-full:DilutedEarningsLossPerShare",  # the actual ifrs-full name
+    ]),
+    "dividends_per_share": ("pershare", [
+        "us-gaap:CommonStockDividendsPerShareDeclared",
+        "us-gaap:CommonStockDividendsPerShareCashPaid",
+        "ifrs-full:DividendsRecognisedAsDistributionsToOwnersOfParentRelatingToCurrentYearPerShare",
+        # proposed for the year just ended, the IFRS counterpart of "declared"
+        "ifrs-full:DividendsProposedOrDeclaredBeforeFinancialStatementsAuthorisedForIssueButNotRecognisedAsDistributionToOwnersPerShare",
+    ]),
+    "shares_diluted_avg": ("pershare", [
+        "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+        "ifrs-full:AdjustedWeightedAverageShares",
+    ]),
+    # Cover-page count after the year-end; stored at the filing's period end,
+    # with the "as of" date appended to source_tag.
+    "shares_outstanding": ("cover", [
+        "dei:EntityCommonStockSharesOutstanding",
+        "ifrs-full:NumberOfSharesOutstanding",
+    ]),
 }
 
+# Unit kind per item; everything else is an amount of money.
+UNIT_KINDS = {"eps_diluted": "per_share", "dividends_per_share": "per_share",
+              "shares_diluted_avg": "shares", "shares_outstanding": "shares"}
+FLOW_STATEMENTS = {"income", "cashflow", "pershare"}
 
-def normalize(raw_payload: dict) -> list[dict]:
-    """Convert raw source data to rows: {fiscal_year, period_end, filed_date,
-    statement, item, value, unit}.
+# tag -> [(item, priority)]; one tag may feed several items (e.g. StockholdersEquity)
+TAG_TO_ITEMS: dict[str, list[tuple[str, int]]] = defaultdict(list)
+for _item, (_stmt, _tags) in ITEMS.items():
+    for _prio, _tag in enumerate(_tags):
+        TAG_TO_ITEMS[_tag].append((_item, _prio))
 
-    TODO (you): this is the core of the project. Questions to settle:
-    - several tags map to one item: which has priority?
-    - annual vs quarterly facts: how do you filter to full-year values?
-    - restatements: same period reported twice, which do you keep?
-    """
-    raise NotImplementedError
+EDGAR_ANNUAL_FORMS = {"10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A"}
+EDGAR_TAXONOMIES = ("us-gaap", "ifrs-full", "dei")
+MIN_ANNUAL_DAYS, MAX_ANNUAL_DAYS = 350, 380
+
+
+def unit_kind(unit: str) -> str | None:
+    """'USD' -> money, 'USD/shares' -> per_share, 'shares' -> shares."""
+    if re.fullmatch(r"[A-Z]{3}", unit):
+        return "money"
+    if re.fullmatch(r"[A-Z]{3}/shares", unit):
+        return "per_share"
+    return "shares" if unit == "shares" else None
+
+
+def _oim_unit(unit: str) -> str:
+    """xBRL-JSON 'iso4217:EUR/xbrli:shares' -> 'EUR/shares', like EDGAR's units."""
+    return "/".join(part.split(":")[-1] for part in unit.split("/"))
+
+
+@dataclass(frozen=True)
+class Fact:
+    filing_id: str
+    form: str
+    filed_date: date
+    tag: str
+    start: date | None  # None for instants (balances)
+    end: date  # inclusive
+    value: float
+    unit: str
+
+
+def fiscal_year(period_end: date) -> int:
+    """Calendar year the period ends in; 52/53-week years ending in the first
+    week of January belong to the previous year."""
+    if period_end.month == 1 and period_end.day <= 7:
+        return period_end.year - 1
+    return period_end.year
+
+
+def edgar_facts(payload: dict) -> list[Fact]:
+    out = []
+    for taxonomy in EDGAR_TAXONOMIES:
+        for tag, body in payload.get("facts", {}).get(taxonomy, {}).items():
+            qtag = f"{taxonomy}:{tag}"
+            if qtag not in TAG_TO_ITEMS:
+                continue
+            for unit, entries in body.get("units", {}).items():
+                if unit_kind(unit) is None:
+                    continue
+                for e in entries:
+                    if e.get("form") not in EDGAR_ANNUAL_FORMS or e.get("val") is None:
+                        continue
+                    out.append(Fact(
+                        filing_id=f"edgar:{e['accn']}",
+                        form=e["form"],
+                        filed_date=date.fromisoformat(e["filed"]),
+                        tag=qtag,
+                        start=date.fromisoformat(e["start"]) if e.get("start") else None,
+                        end=date.fromisoformat(e["end"]),
+                        value=float(e["val"]),
+                        unit=unit,
+                    ))
+    return out
+
+
+def _oim_date(stamp: str, is_end: bool) -> date:
+    """Parse an xBRL-JSON date. Ends and instants at midnight are exclusive:
+    2025-01-01T00:00:00 means the close of 2024-12-31."""
+    day, _, clock = stamp.partition("T")
+    d = date.fromisoformat(day)
+    if is_end and clock.startswith("00:00"):
+        return d - timedelta(days=1)
+    return d
+
+
+_CORE_DIMENSIONS = {"concept", "entity", "period", "unit", "language"}
+
+
+def xbrl_json_facts(payload: dict, filing_id: str, filed: date,
+                    form: str = "ESEF") -> list[Fact]:
+    """Facts from one xBRL-JSON report, skipping dimensional (breakdown) facts."""
+    out = []
+    for fact in payload.get("facts", {}).values():
+        dims = fact.get("dimensions", {})
+        if set(dims) - _CORE_DIMENSIONS:
+            continue
+        tag, value = dims.get("concept"), fact.get("value")
+        unit = _oim_unit(dims.get("unit", ""))
+        if tag not in TAG_TO_ITEMS or unit_kind(unit) is None or value is None:
+            continue
+        period = dims["period"]
+        if "/" in period:
+            s, e = period.split("/")
+            start, end = _oim_date(s, is_end=False), _oim_date(e, is_end=True)
+        else:
+            start, end = None, _oim_date(period, is_end=True)
+        out.append(Fact(filing_id, form, filed, tag, start, end, float(value), unit))
+    return out
+
+
+def is_annual_report(payload: dict) -> bool:
+    """filings.xbrl.org lists interim reports alongside annual ones, with nothing
+    in the metadata to tell them apart, so look for a full-year period."""
+    for fact in payload.get("facts", {}).values():
+        start, sep, end = fact.get("dimensions", {}).get("period", "").partition("/")
+        if sep:
+            days = (_oim_date(end, is_end=True) - _oim_date(start, is_end=False)).days
+            if MIN_ANNUAL_DAYS <= days <= MAX_ANNUAL_DAYS:
+                return True
+    return False
+
+
+def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
+    by_filing: dict[str, list[Fact]] = defaultdict(list)
+    for f in facts:
+        by_filing[f.filing_id].append(f)
+
+    rows = []
+    for filing_id, ffacts in by_filing.items():
+        flows = [f for f in ffacts if f.start is not None
+                 and MIN_ANNUAL_DAYS <= (f.end - f.start).days <= MAX_ANNUAL_DAYS]
+        cover = [f for f in ffacts if f.start is None and _is_cover(f.tag)]
+        instants = [f for f in ffacts if f.start is None and not _is_cover(f.tag)]
+        year_ends = {f.end for f in flows}
+        if not year_ends and instants:  # balance-only filing
+            year_ends = {max(f.end for f in instants)}
+        kept = flows + [f for f in instants if f.end in year_ends]
+        if not kept:
+            continue
+
+        money = [f.unit for f in kept if unit_kind(f.unit) == "money"]
+        currency = Counter(money).most_common(1)[0][0] if money else None
+        filing_period_end = max(year_ends)
+        filed = min(f.filed_date for f in ffacts)
+        form = ffacts[0].form
+
+        # Per (period_end, item): lowest tag priority wins, then the filing's
+        # main currency, then (cover page) the latest date, then the first fact.
+        best: dict[tuple[date, str], tuple[tuple, Fact]] = {}
+        for f in kept + cover:
+            for item, prio in TAG_TO_ITEMS[f.tag]:
+                statement = ITEMS[item][0]
+                # guards against a tag listed under the wrong statement or unit
+                if unit_kind(f.unit) != UNIT_KINDS.get(item, "money"):
+                    continue
+                if statement == "cover":
+                    key = (filing_period_end, item)
+                    rank = (prio, False, -f.end.toordinal())
+                else:
+                    if (statement in FLOW_STATEMENTS) != (f.start is not None):
+                        continue
+                    key = (f.end, item)
+                    rank = (prio, f.unit.split("/")[0] != currency, 0)
+                if key not in best or rank < best[key][0]:
+                    best[key] = (rank, f)
+
+        for (period_end, item), (_, f) in sorted(best.items()):
+            rows.append({
+                "filing_id": filing_id,
+                "company_id": company_id,
+                "source": source,
+                "form": form,
+                "filed_date": filed,
+                "filing_period_end": filing_period_end,
+                "period_end": period_end,
+                "fiscal_year": fiscal_year(period_end),
+                "statement": ITEMS[item][0],
+                "item": item,
+                "value": f.value,
+                "unit": f.unit,
+                "source_tag": f"{f.tag}@{f.end}" if ITEMS[item][0] == "cover" else f.tag,
+            })
+    return rows
+
+
+def _is_cover(tag: str) -> bool:
+    return any(ITEMS[item][0] == "cover" for item, _ in TAG_TO_ITEMS[tag])
+
+
+def normalize_edgar(payload: dict, company_id: str) -> list[dict]:
+    return annual_rows(edgar_facts(payload), company_id, "edgar")
+
+
+def normalize_esef(index: dict, folder: Path, company_id: str) -> list[dict]:
+    facts: list[Fact] = []
+    for f in select_filings(index["filings"]):
+        a = f["attributes"]
+        path = folder / f"{a['fxo_id']}.json"
+        if not path.exists():
+            continue
+        payload = json.loads(path.read_text())
+        if not is_annual_report(payload):
+            continue
+        facts += xbrl_json_facts(payload, f"esef:{a['fxo_id']}",
+                                 date.fromisoformat(esef_filed_date(a)))
+    return annual_rows(facts, company_id, "esef")
+
+
+def normalize(raw: RawFiling) -> list[dict]:
+    path = Path(raw.path)
+    payload = json.loads(path.read_text())
+    if raw.source == "edgar":
+        return normalize_edgar(payload, raw.company_id)
+    if raw.source == "esef":
+        return normalize_esef(payload, path.parent, raw.company_id)
+    raise ValueError(f"Unknown source {raw.source!r}")
+
+
+def detect_standard(rows: list[dict]) -> str | None:
+    counts = Counter(r["source_tag"].split(":")[0] for r in rows
+                     if r["source_tag"].startswith(("us-gaap:", "ifrs-full:")))
+    if not counts:
+        return None
+    return "IFRS" if counts.most_common(1)[0][0] == "ifrs-full" else "US-GAAP"
