@@ -152,18 +152,26 @@ class Ratio:
     fmt: str
     calc: Calc
     formula_en: str
-    kaava_fi: str
+    formula_fi: str
     tells_en: str
-    kertoo_fi: str
+    tells_fi: str
 
 
 def _div(a: str, b: str) -> Calc:
     return lambda c: (f"{c.r(a)}/{c.r(b)}", [c.r(a), c.r(b)])
 
 
+def _positive_div(top: Callable[[Ctx], str], bottom_key: str) -> Calc:
+    """top / bottom, blank when bottom <= 0: multiples and payout ratios of a loss
+    mean nothing."""
+    def calc(c: Ctx):
+        t, b = top(c), c.r(bottom_key)
+        return f'IF({b}<=0,"",{t}/{b})', [t, b]
+    return calc
+
+
 def _over_positive(a: str, b: str) -> Calc:
-    """a / b, blank when b <= 0 (a payout ratio of a loss means nothing)."""
-    return lambda c: (f'IF({c.r(b)}<=0,"",{c.r(a)}/{c.r(b)})', [c.r(a), c.r(b)])
+    return _positive_div(lambda c: c.r(a), b)
 
 
 def _growth(key: str, split_adjusted: bool = False) -> Calc:
@@ -307,14 +315,6 @@ RATIO_LIST = [
           "Taseen loppusumma tänä vuonna / edellisen vuoden loppusumma − 1",
           "How fast the balance sheet grows.", "Kuinka nopeasti yrityksen tase kasvaa."),
 ]
-
-
-def _positive_div(top: Callable[[Ctx], str], bottom_key: str) -> Calc:
-    """top / bottom, blank when bottom <= 0: multiples of negative earnings mean nothing."""
-    def calc(c: Ctx):
-        t, b = top(c), c.r(bottom_key)
-        return f'IF({b}<=0,"",{t}/{b})', [t, b]
-    return calc
 
 
 def _ev(c: Ctx):
@@ -480,7 +480,7 @@ DERIVED_DEFINITIONS = [
      "Liiketoiminnan rahavirta − investoinnit", ("Cash left after maintaining and growing the "
      "asset base."), "Raha, joka jää jäljelle investointien jälkeen."),
     ("Interest-bearing debt", "Korollinen vieras pääoma",
-     ("Borrowings (non-current + current, else long-term debt total) + commercial paper + "
+     ("Borrowings (non-current + current, else long-term debt total) + "
      "short-term borrowings (else commercial paper) + lease liabilities, as reported. Blank in a "
      "year with no long-term debt figure if other years have one"),
      ("Lainat (pitkä- ja lyhytaikaiset, muuten pitkäaikainen velka yhteensä) + "
@@ -509,7 +509,7 @@ KEY_FIGURES = [
     ("ROE / Oman pääoman tuotto-%", RATIOS, "roe", PCT),
     ("ROI / Sijoitetun pääoman tuotto-%", RATIOS, "roi", PCT),
     ("Equity ratio / Omavaraisuusaste", RATIOS, "equity_ratio", PCT),
-    ("Velkaantumisaste", RATIOS, "gearing", PCT),
+    ("Gearing / Velkaantumisaste", RATIOS, "gearing", PCT),
     ("Current ratio", RATIOS, "current_ratio", MULT),
     ("Quick ratio", RATIOS, "quick_ratio", MULT),
 ]
@@ -608,7 +608,7 @@ def load_prices(path: Path | None) -> dict[str, dict]:
     if not path:
         return {}
     text = Path(path).read_text(encoding="utf-8-sig")
-    header = text.splitlines()[0]
+    header = next(iter(text.splitlines()), "")
     delimiter = ";" if header.count(";") > header.count(",") else ","
 
     def number(row, key, line):
@@ -920,7 +920,7 @@ def _definitions(book: Book) -> None:
            "ensimmäisenä vuonna käytetään vuoden lopun arvoa.")
     _header_row(book, s, 4, ["Ratio", "Tunnusluku", "Formula", "Kaava", "What it tells",
                              "Mitä se kertoo"], numeric_from=99)
-    entries = [(x.en, x.fi, x.formula_en, x.kaava_fi, x.tells_en, x.kertoo_fi)
+    entries = [(x.en, x.fi, x.formula_en, x.formula_fi, x.tells_en, x.tells_fi)
                for x in [*RATIO_LIST, *VALUATION_LIST]] + DERIVED_DEFINITIONS
     for i, entry in enumerate(entries, start=5):
         for j, text in enumerate(entry, start=1):
@@ -1223,7 +1223,7 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
     at = [row[0] for row in BALANCE_ROWS].index("interest_bearing_debt") + 1
     balance_rows = BALANCE_ROWS[:at] + components + BALANCE_ROWS[at:]
     for sheet, rows in ((INCOME, INCOME_ROWS), (BALANCE, balance_rows), (CASHFLOW, CASHFLOW_ROWS)):
-        for i, (key, *_rest) in enumerate(rows):
+        for i, (key, *_) in enumerate(rows):
             book.rows[sheet][key] = 5 + i
     _market_data(book, data, prices)  # its rows are needed by Valuation
 
@@ -1244,8 +1244,8 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
 
     _ratio_sheet(book, RATIOS, RATIO_LIST, "Ratios / Tunnusluvut",
                  "Every value is a formula: click a cell to see the calculation. Kaikki arvot "
-                 "ovat kaavoja: klikkaa solua nähdäksesi laskutavan. Definitions on the next "
-                 "sheet / kaavat seuraavalla välilehdellä.",
+                 "ovat kaavoja: klikkaa solua nähdäksesi laskutavan. Definitions on the "
+                 "Ratio definitions sheet / kaavat Ratio definitions -välilehdellä.",
                  data.years, [ctx(j) for j in range(len(data.years))])
     latest = prices.get("latest", {})
     latest_label = (f"Latest ({latest['retrieved'].isoformat()})" if latest.get("retrieved")

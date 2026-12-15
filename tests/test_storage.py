@@ -84,3 +84,13 @@ def test_rerun_drops_items_no_longer_produced(edgar_payload):
     upsert_rows(con, [r for r in rows if r["item"] != "net_income"])
     assert con.execute(
         "SELECT count(*) FROM financials WHERE item = 'net_income'").fetchone() == (0,)
+
+
+def test_refetch_drops_filings_no_longer_produced(edgar_payload):
+    con, rows = _loaded(edgar_payload)
+    kept = rows[0]["filing_id"]
+    upsert_rows(con, [r for r in rows if r["filing_id"] == kept])
+    filings = {r[0] for r in con.execute("SELECT filing_id FROM filings").fetchall()}
+    checked = {r[0] for r in con.execute("SELECT filing_id FROM validation_results").fetchall()}
+    assert filings == {kept}
+    assert checked <= {kept}

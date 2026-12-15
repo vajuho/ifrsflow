@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS financials (
     filing_id VARCHAR NOT NULL REFERENCES filings(filing_id),
     period_end DATE NOT NULL,       -- a filing also reports prior-year comparatives
     fiscal_year INTEGER NOT NULL,
-    statement VARCHAR NOT NULL,     -- 'income' | 'balance'
+    statement VARCHAR NOT NULL,     -- 'income' | 'balance' | 'cashflow' | 'pershare' | 'cover'
     item VARCHAR NOT NULL,          -- canonical name, e.g. 'revenue'
     value DOUBLE NOT NULL,
     unit VARCHAR NOT NULL,          -- e.g. 'USD', 'EUR'
@@ -109,7 +109,7 @@ def upsert_company(con: duckdb.DuckDBPyConnection, company: Company) -> None:
 
 def upsert_rows(con: duckdb.DuckDBPyConnection, rows: list[dict]) -> None:
     """Store normalized rows, replacing the figures previously stored for the
-    same companies, so re-running never duplicates and items that a
+    same companies, so re-running never duplicates and items or filings that a
     re-normalization no longer produces do not linger."""
     if not rows:
         return
@@ -121,6 +121,7 @@ def upsert_rows(con: duckdb.DuckDBPyConnection, rows: list[dict]) -> None:
         for r in rows
     }
     companies = {r["company_id"] for r in rows}
+    _drop_stale_filings(con, companies, list(filings))
     con.execute("BEGIN")
     try:
         con.executemany(
@@ -144,6 +145,19 @@ def upsert_rows(con: duckdb.DuckDBPyConnection, rows: list[dict]) -> None:
     except Exception:
         con.execute("ROLLBACK")
         raise
+
+
+def _drop_stale_filings(con: duckdb.DuckDBPyConnection, companies: set[str],
+                        keep: list[str]) -> None:
+    """Delete the companies' filings that are not in ``keep``, with their figures
+    and checks. Each statement commits on its own: DuckDB refuses to delete a
+    referenced row in the transaction that deleted the rows referencing it."""
+    stale = [(c, keep) for c in companies]
+    where = "SELECT filing_id FROM filings WHERE company_id = ? AND NOT list_contains(?, filing_id)"
+    con.executemany(f"DELETE FROM financials WHERE filing_id IN ({where})", stale)
+    con.executemany(f"DELETE FROM validation_results WHERE filing_id IN ({where})", stale)
+    con.executemany(
+        "DELETE FROM filings WHERE company_id = ? AND NOT list_contains(?, filing_id)", stale)
 
 
 def upsert_validation(con: duckdb.DuckDBPyConnection, results: list[dict]) -> None:

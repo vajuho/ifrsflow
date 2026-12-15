@@ -58,7 +58,7 @@ def run_checks(rows: list[dict]) -> list[dict]:
             le = v.get("total_liabilities_and_equity")
             if a is not None and li is not None and e is not None:
                 total = li + v.get("temporary_equity", 0.0) + e
-                ok = check_balance_sheet(a, total - e, e)
+                ok = _close(a, total)
                 out.append(_result(key, "balance_sheet", "pass" if ok else "fail",
                                    f"assets={a:,.0f} liabilities+equity={total:,.0f}"))
             elif a is not None and le is not None:

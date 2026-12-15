@@ -103,3 +103,9 @@ def test_ingest_end_to_end(tmp_path, edgar_payload):
         ("has_total_assets", "edgar:0000000001-24-000001")]
     latest = con.execute("SELECT max(period_end) FROM financials_latest").fetchone()[0]
     assert latest == date(2024, 12, 31)
+
+
+def test_select_filings_drops_undated_filings():
+    undated = _filing("A-2023-FI-0", "2023-12-31", None)
+    undated["attributes"]["date_added"] = None
+    assert select_filings([undated]) == []

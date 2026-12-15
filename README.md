@@ -1,116 +1,193 @@
 # ifrsflow
 
-Loads annual-report financials of US and European listed companies into
-DuckDB: income statement and balance sheet, normalized to a fixed set of items,
-versioned per filing and validated.
+ifrsflow loads the annual financial statements of US and European listed companies
+into DuckDB. It fetches XBRL filings, maps them to a fixed set of income statement,
+balance sheet and cash flow items, keeps every filing as its own version and runs
+validation checks on the result. Any stored company can be exported to an Excel
+workbook with ratios and valuation multiples.
 
 ```
 resolve company -> pick source -> fetch raw -> normalize -> store -> validate
 ```
 
-Sources: SEC EDGAR (US filers, plus foreign filers' 20-F/40-F) and ESEF
-(European IFRS reports, via filings.xbrl.org).
+Data sources:
 
-## Setup
+- **SEC EDGAR**: US filers (10-K) and foreign private issuers (20-F, 40-F).
+- **ESEF**: European IFRS annual reports, via [filings.xbrl.org](https://filings.xbrl.org).
+
+## Requirements
+
+- Python 3.10 or later
+- A `SEC_USER_AGENT` value with your name and email address. SEC requires one for
+  all EDGAR requests.
+
+## Installation
+
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate
 pip install -e ".[dev]"
-cp .env.example .env   # fill in SEC_USER_AGENT (your name + email; SEC requires it)
+cp .env.example .env    # then set SEC_USER_AGENT
 pytest
 ```
 
 ## Usage
+
 ```bash
 ifrsflow fetch AAPL MSFT                  # SEC ticker
-ifrsflow fetch 549300A0JPRWG1KI7U06       # LEI -> ESEF (Nokia)
-ifrsflow fetch FI0009000681 "KONE"        # ISIN (via GLEIF) or company name
-ifrsflow fetch --file companies.txt       # one query per line
-ifrsflow fetch --offline AAPL             # re-normalize from data/raw/
-ifrsflow show AAPL                        # latest figures, millions
-ifrsflow show AAPL --as-of 2020-01-01     # only what had been filed by that date
-ifrsflow excel AAPL                       # Excel workbook -> exports/AAPL.xlsx
-ifrsflow update-tickers                   # refresh SEC's ticker -> CIK list
+ifrsflow fetch 549300A0JPRWG1KI7U06       # LEI, fetched from ESEF (Nokia)
+ifrsflow fetch FI0009000681 "KONE"        # ISIN (resolved via GLEIF) or company name
+ifrsflow fetch --file companies.txt       # one query per line, # for comments
+ifrsflow fetch --offline AAPL             # re-normalize from data/raw/ without downloading
+ifrsflow show AAPL                        # latest figures, in millions
+ifrsflow show AAPL --as-of 2020-01-01     # only figures filed on or before that date
+ifrsflow excel AAPL                       # write exports/AAPL.xlsx
+ifrsflow update-tickers                   # refresh SEC's ticker-to-CIK list
 ```
 
-Tables and views in `data/processed/ifrsflow.duckdb`:
+To use a database other than `data/processed/ifrsflow.duckdb`, pass `--db PATH`
+before the command, e.g. `ifrsflow --db other.duckdb show AAPL`.
 
-| object | what |
+## Database
+
+| Table or view | Contents |
 |---|---|
-| `companies`, `filings`, `financials` | every filing's own figures, including restated comparatives |
-| `validation_results` | pass/fail/skip per filing, period and check |
-| `financials_versions` | financials joined with filing metadata; `is_comparative` marks prior-year figures |
-| `financials_latest` | most recently filed value per company, period and item |
-| `financials_as_of(DATE 'YYYY-MM-DD')` | point-in-time: latest value filed on or before the date |
+| `companies`, `filings`, `financials` | The figures of every filing, including restated comparatives |
+| `validation_results` | Pass, fail or skip per filing, period and check |
+| `financials_versions` | `financials` joined with filing metadata; `is_comparative` marks prior-year figures |
+| `financials_latest` | The most recently filed value per company, period and item |
+| `financials_as_of(DATE 'YYYY-MM-DD')` | Point-in-time view: the latest value filed on or before the date |
 
-### Excel export
-`ifrsflow excel <company>` fetches the company if it is not stored yet (`--refresh` to
-update it) and writes one workbook with the last 10 years (`--years N`) to
-`exports/<ticker or name>.xlsx` (`--out PATH`):
+## Excel export
 
-| sheet | contents |
+`ifrsflow excel <company>` fetches the company if it is not yet stored and writes a
+workbook covering the last 10 fiscal years.
+
+| Option | Effect |
 |---|---|
-| Summary | company card, key figures, latest valuation, and charts: pies of assets, funding and where revenue went (left out when operating income is not reported); revenue and net income; margins and equity ratio; P/E and EV/EBITDA |
-| Income statement, Balance sheet, Cash flow | millions, years in columns, English and Finnish labels. EBITDA, gross profit (when not reported), interest-bearing debt and free cash flow are formulas |
-| Ratios | profitability (incl. EBITDA margin, ROI), liquidity (current and quick ratio), leverage (equity ratio, velkaantumisaste, net gearing) and growth |
-| Valuation | market cap, EV, P/E, P/B, P/S, EV/EBITDA, EV/EBIT, yields, payout, cash conversion, interest coverage, EPS growth, 5-year EPS CAGR and PEG, per year plus a Latest column |
-| Ratio definitions | every formula in words, in English and Finnish, with what it tells |
-| Market data | share price inputs (blue cells), currency, source, retrieval date, FX rate and a split since the last report |
-| Sources | XBRL tag, filing and filing date behind every number |
+| `--years N` | Number of fiscal years to include (default 10) |
+| `--out PATH` | Output file (default `exports/<ticker or name>.xlsx`) |
+| `--refresh` | Fetch the latest filings before exporting |
+| `--offline` | Use only stored raw data when fetching |
+| `--prices FILE` | Share prices for the valuation sheets (see below) |
 
-Every derived number is a live formula, stored with its result so file previews show
-numbers too. A value whose inputs are missing is left blank.
+The workbook contains these sheets:
 
-Share prices are not in XBRL, so valuation stays blank until you enter prices on the
-Market data sheet or pass a CSV with `--prices prices.csv`:
+| Sheet | Contents |
+|---|---|
+| Summary | Company details, key figures, latest valuation and charts: asset and funding composition, revenue allocation (omitted when operating income is not reported), revenue and net income, margins and equity ratio, P/E and EV/EBITDA |
+| Income statement, Balance sheet, Cash flow | Figures in millions with fiscal years as columns. EBITDA, gross profit (when not reported), interest-bearing debt and free cash flow are calculated |
+| Ratios | Profitability (including EBITDA margin and ROI), liquidity (current and quick ratio), leverage (equity ratio, debt ratio, liabilities-to-equity, net gearing) and growth |
+| Valuation | Market cap, EV, P/E, P/B, P/S, EV/EBITDA, EV/EBIT, earnings, dividend, free cash flow and shareholder yields, payout ratio, cash conversion, interest coverage, EPS growth, 5-year EPS CAGR and PEG, per year and for the latest price |
+| Ratio definitions | The formula and interpretation of each ratio |
+| Market data | Share price inputs (blue cells), currency, source, retrieval date, FX rate and any share split since the last report |
+| Sources | The XBRL tag, filing and filing date behind each reported figure |
 
-```
+Line items and ratio definitions are labelled in both English and Finnish.
+
+Every derived value is an Excel formula, saved together with its computed result so
+that file previews also show the numbers. A value whose inputs are missing is left
+blank.
+
+### Share prices
+
+XBRL filings do not contain share prices, so the valuation figures stay blank until
+prices are entered on the Market data sheet or supplied with `--prices`:
+
+```csv
 fiscal_year,price,currency,source,retrieved,fx_rate
-2025,123.45,USD,<where the price came from>,2025-12-01,
-latest,123.45,EUR,<where the price came from>,2026-12-14,1.05
+2025,123.45,USD,Nasdaq closing price,2025-12-01,
+latest,123.45,EUR,Nasdaq Helsinki closing price,2026-12-14,1.05
 ```
 
-(Placeholder numbers: use real prices from a source you can name.) Semicolon-separated
-files with decimal commas, as Finnish Excel saves them, work too.
+The values above only illustrate the format. Semicolon-separated files with decimal
+commas, as saved by Excel in a Finnish locale, are also accepted.
 
-- Use the closing price as traded on that day, not a split-adjusted history, so it matches
-  the per-share figures as first reported.
-- A price in another currency than the statements needs `fx_rate` (one unit of the price
-  currency in the statement currency).
-- If the shares were split after the last annual report, add a `split_since_report`
-  column and put the split (e.g. `10` for 10:1) on the `latest` row.
+- Use the closing price as traded on that date, not a split-adjusted price history,
+  so that it matches the per-share figures as originally reported.
+- If the price currency differs from the reporting currency, set `fx_rate` to the
+  value of one unit of the price currency in the reporting currency.
+- If the shares have been split since the last annual report, add a
+  `split_since_report` column and enter the split ratio on the `latest` row
+  (for example `10` for a 10-for-1 split).
 
-Per-share figures (EPS, dividend per share) and the diluted share count are shown as first
-reported in each year's own report, so they match that year's share price. A share-split
-factor row on the Cash flow sheet puts them on today's share basis for the growth rates.
+Per-share figures (EPS, dividend per share) and the diluted share count are shown as
+first reported in each year's own filing, so they match that year's share price. A
+share-split factor row on the Cash flow sheet restates them on the current share
+basis for the growth calculations.
 
-## Design notes
-- Raw responses are stored untouched in `data/raw/`, so normalization can be re-run without refetching (`--offline`). Resolving an LEI, ISIN or name still queries GLEIF / filings.xbrl.org; tickers resolve offline.
-- Each source implements the `Source` protocol (`sources/base.py`) and is registered in `sources/__init__.py`; its payload format also needs a branch in `normalize.normalize`.
-- Re-running a fetch replaces the company's stored figures, so nothing is duplicated and items that are no longer produced (e.g. after editing `ITEMS`) disappear.
-- Every filing keeps `filed_date` to avoid look-ahead bias. For ESEF it is the publication date, or else the date filings.xbrl.org added the filing, which is never earlier than the real one.
-- `company_id` is `cik:<CIK>` for SEC filers and `lei:<LEI>` otherwise. A company that files with both (e.g. Nokia: ticker `NOK` and its LEI) is stored separately for each source.
-- Contact details from `SEC_USER_AGENT` go only to SEC hosts. Other APIs see a generic client name.
+## Design
+
+- Raw API responses are stored unchanged in `data/raw/`, so normalization can be
+  re-run without downloading again (`--offline`). Tickers resolve offline; LEI, ISIN
+  and name lookups still query GLEIF and filings.xbrl.org.
+- Each source implements the `Source` protocol in `sources/base.py` and is registered
+  in `sources/__init__.py`. Its payload format also needs a branch in
+  `normalize.normalize`.
+- Fetching a company again replaces its stored figures. Nothing is duplicated, and
+  items or filings that are no longer produced (for example after editing `ITEMS`) are
+  removed.
+- Each filing records its `filed_date` so that queries can avoid look-ahead bias. For
+  ESEF this is the publication date or, if missing, the date filings.xbrl.org added
+  the filing, which is never earlier than the actual date.
+- `company_id` is `cik:<CIK>` for SEC filers and `lei:<LEI>` for others. A company
+  that files with both (such as Nokia, ticker `NOK`) is stored once per source.
+- The contact details in `SEC_USER_AGENT` are sent only to SEC hosts. Other APIs
+  receive a generic client name.
 
 ## Normalization rules
-- Only annual reports: 10-K, 10-KT, 20-F, 40-F and their amendments, and ESEF annual reports. filings.xbrl.org also lists interim reports; a report with no full-year period is skipped.
-- Flow items (income and cash flow statements, per-share figures) must cover 350-380 days. This accepts 52/53-week years and drops the quarters some 10-Ks include.
-- Balance items are kept only at fiscal year-ends that appear in the same filing.
-- Several tags map to one item (`ITEMS` in `normalize.py`): the first tag in the list that the filing reports wins. The tag used is stored in `financials.source_tag`.
-- `fiscal_year` is the calendar year the period ends in. Years ending January 1-7 count as the previous year (53-week calendars).
-- `total_equity` includes non-controlling interests (so A = L + E holds). `equity_parent` excludes them. `net_income` is attributable to the parent, falling back to total profit when the split is not reported.
-- Dimensional (segment/breakdown) facts are ignored.
-- Validation also flags a year whose total assets are 100x off the company's median, the sign of a filing tagged in the wrong units.
+
+- Only annual reports are used: 10-K, 10-KT, 20-F, 40-F and their amendments, and
+  ESEF annual reports. filings.xbrl.org also lists interim reports; any report
+  without a full-year period is skipped.
+- Flow items (income statement, cash flow and per-share figures) must cover 350 to 380
+  days. This accepts 52/53-week years and excludes quarterly figures included in
+  some 10-Ks.
+- Balance sheet items are kept only for fiscal year-ends that appear in the same
+  filing.
+- Several XBRL tags can map to one item (`ITEMS` in `normalize.py`). The first tag in
+  the list that the filing reports is used, and it is stored in
+  `financials.source_tag`.
+- `fiscal_year` is the calendar year in which the period ends. Periods ending
+  January 1–7 belong to the previous year (53-week calendars).
+- `total_equity` includes non-controlling interests, so that assets equal liabilities
+  plus equity. `equity_parent` excludes them. `net_income` is the profit attributable
+  to owners of the parent, or total profit when the split is not reported.
+- Dimensional (segment and breakdown) facts are ignored.
+- Validation flags any year whose total assets differ from the company's median by more than a
+  factor of 100, which usually means the filing was tagged in the wrong unit.
 
 ## Known limitations
-- ESEF filers often tag line items with company-specific extension concepts, which are not mapped, so some items can be missing (validation flags missing revenue/total assets).
-- Banks and insurers lack items such as cost of revenue and current assets.
-- When a filer reports no total liabilities, the balance sheet check can only compare assets with the liabilities-and-equity total and is recorded as a skip.
-- Tickers map to the CIK in SEC's current ticker file. After a holding-company reorganization that can be a new CIK with no annual reports yet; `fetch` then reports no figures.
-- ESEF coverage starts with financial years 2020/2021, and not every company is on filings.xbrl.org (e.g. SAP and Siemens are not). SEC filers among them can be fetched by ticker instead.
-- One ESEF filing is kept per period: the earliest-filed language version. Without a publication date its `filed_date` is when filings.xbrl.org added it, which can be years late, so point-in-time queries may miss it.
-- Interim ESEF reports are downloaded (filings.xbrl.org does not mark them) and then skipped.
-- GLEIF's ISIN -> LEI mapping is incomplete. Prefer an LEI or name when an ISIN lookup fails.
-- The cash flow sheet holds only the headline items (operating cash flow, capex, dividends, buybacks).
-- Some companies leave items untagged: Microsoft reports no depreciation and amortisation tag (no EBITDA), and Nokia and Novo Nordisk report no diluted share count (no market cap). Depreciation falls back to tags that cover depreciation only (Nokia) or include impairments (Novo Nordisk); the tag used is on the Sources sheet.
-- Per-share figures are as first reported but net income is the latest restated figure, so EPS × shares can differ from net income after a restatement (Microsoft FY2017, ASC 606). For banks the gap is preferred dividends.
-- A company that stops tagging an item leaves it blank; e.g. Apple has not tagged interest expense since FY2023, so its ROI and interest coverage are blank for later years.
+
+- ESEF filers often tag line items with company-specific extension concepts, which
+  are not mapped, so some items can be missing. Validation flags missing revenue and
+  total assets.
+- Banks and insurers do not report items such as cost of revenue and current assets.
+- When a filer reports no total liabilities, the balance sheet check can only compare
+  total assets with total liabilities and equity, and it is recorded as a skip.
+- Tickers map to the CIK in SEC's current ticker file. After a holding-company
+  reorganization this can be a new CIK with no annual reports yet, in which case
+  `fetch` returns no figures.
+- ESEF coverage starts with financial years 2020/2021, and not every company is on
+  filings.xbrl.org (SAP and Siemens, for example, are not). Companies that also file
+  with the SEC can be fetched by ticker instead.
+- Only one ESEF filing is kept per period: the earliest-filed language version. When
+  it has no publication date, its `filed_date` is the date filings.xbrl.org added it,
+  which can be years late, so point-in-time queries may miss it.
+- filings.xbrl.org does not mark interim ESEF reports, so they are downloaded before
+  being skipped.
+- GLEIF's ISIN-to-LEI mapping is incomplete. If an ISIN lookup fails, use the LEI or
+  the company name.
+- The Cash flow sheet contains only headline items: operating cash flow, capital
+  expenditure, dividends and share buybacks.
+- Some companies leave items untagged. Microsoft reports no depreciation and
+  amortisation tag, so EBITDA is unavailable; Nokia and Novo Nordisk report no
+  diluted share count, so market cap is unavailable. Depreciation falls back to tags
+  that cover depreciation only (Nokia) or include impairments (Novo Nordisk); the tag
+  used is shown on the Sources sheet.
+- Per-share figures are as first reported, while net income is the latest restated
+  value, so EPS multiplied by shares can differ from net income after a restatement
+  (Microsoft FY2017, ASC 606). For banks the difference is preferred dividends.
+- When a company stops tagging an item, it is left blank. Apple, for example, has not
+  tagged interest expense since FY2023, so its ROI and interest coverage are blank
+  for later years.

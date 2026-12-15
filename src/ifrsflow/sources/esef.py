@@ -20,14 +20,16 @@ BASE_URL = "https://filings.xbrl.org"
 def select_filings(filings: list[dict]) -> list[dict]:
     """One filing per reporting period, ordered by period.
 
-    Filings without an xBRL-JSON (failed conversions) are dropped. The same
+    Filings without an xBRL-JSON (failed conversions) or without any date are
+    dropped. The same
     report is often filed in several languages, sometimes weeks apart and some
     without a publication date, so only the earliest-filed copy of each period is
     kept (fewer validation errors breaks ties). Restated figures still arrive
     as comparatives in the next year's report.
     """
     best: dict[str, dict] = {}
-    usable = (f for f in filings if f["attributes"].get("json_url"))
+    usable = (f for f in filings
+              if f["attributes"].get("json_url") and _stamp(f["attributes"]))
     for f in sorted(usable, key=lambda f: (filed_date(f["attributes"]),
                                            f["attributes"].get("error_count") or 0,
                                            f["attributes"]["fxo_id"])):
@@ -39,8 +41,11 @@ def filed_date(attrs: dict) -> str:
     """Publication date, else when filings.xbrl.org added the filing. The
     fallback is never earlier than the real publication, so it cannot
     introduce look-ahead bias."""
-    stamp = attrs.get("published") or attrs.get("date_added") or attrs.get("processed")
-    return stamp[:10]
+    return _stamp(attrs)[:10]
+
+
+def _stamp(attrs: dict) -> str | None:
+    return attrs.get("published") or attrs.get("date_added") or attrs.get("processed")
 
 
 class EsefSource:

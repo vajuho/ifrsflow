@@ -20,7 +20,6 @@ from ifrsflow.sources.esef import select_filings
 
 # item -> (statement, tags in priority order)
 ITEMS: dict[str, tuple[str, list[str]]] = {
-    # income statement
     "revenue": ("income", [
         "us-gaap:Revenues",
         "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
@@ -58,7 +57,6 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "us-gaap:ProfitLoss",
         "ifrs-full:ProfitLoss",
     ]),
-    # balance sheet
     "total_assets": ("balance", ["us-gaap:Assets", "ifrs-full:Assets"]),
     "current_assets": ("balance", [
         "us-gaap:AssetsCurrent",

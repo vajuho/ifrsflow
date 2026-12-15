@@ -17,8 +17,7 @@ from ifrsflow.storage import DEFAULT_DB, init_db
 
 # Errors that skip one company in a batch instead of aborting the run.
 EXPECTED_ERRORS = (CompanyNotFoundError, LookupError, FileNotFoundError, ConfigError,
-                   PriceFileError,
-                   requests.RequestException)
+                   PriceFileError, requests.RequestException)
 
 
 def _queries(args) -> list[str]:
@@ -107,7 +106,10 @@ def cmd_excel(args) -> int:
 
 
 def cmd_update_tickers(args) -> int:
-    path = download_ticker_file()
+    try:
+        path = download_ticker_file()
+    except (ConfigError, requests.RequestException) as exc:
+        sys.exit(f"error: {exc}")
     print(f"saved {path}")
     return 0
 
