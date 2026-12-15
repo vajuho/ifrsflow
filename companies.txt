@@ -1,0 +1,20 @@
+# Default watchlist: ifrsflow fetch --file companies.txt
+# US (SEC EDGAR, by ticker)
+AAPL
+MSFT
+AMZN
+NVDA
+JPM
+JNJ
+KO
+WMT
+PG
+# XOM: SEC's ticker file points at the new ExxonMobil holding company, which has no annual reports yet
+
+# Europe (ESEF, by LEI)
+549300A0JPRWG1KI7U06  # Nokia
+2138001CNF45JP5XZK38  # KONE
+5493009GY1X8GQ66AM14  # Neste
+724500Y6DUVHQD6OXN27  # ASML
+529900S21EQ1BO4ESM68  # TotalEnergies
+549300DAQ1CVT6CXN342  # Novo Nordisk

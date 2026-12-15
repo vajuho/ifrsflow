@@ -1,0 +1,280 @@
+import re
+import zipfile
+
+import pytest
+from conftest import edgar_fact
+from openpyxl import load_workbook
+
+from ifrsflow.excel import SHEETS, PriceFileError, export_company, load_prices
+from ifrsflow.models import Company
+from ifrsflow.normalize import normalize_edgar
+from ifrsflow.storage import init_db, upsert_company, upsert_rows
+from ifrsflow.xlformula import Evaluator, XLError
+
+A23, A24 = "0000000001-24-000001", "0000000001-25-000001"
+FILED23, FILED24 = "2024-02-15", "2025-02-14"
+
+
+def flow(val23, val24, *, restated23=None):
+    """Annual facts: 2023 in its own 10-K (and optionally as restated in the 2024 one)."""
+    facts = [edgar_fact(val23, "2023-12-31", A23, FILED23, start="2023-01-01"),
+             edgar_fact(val24, "2024-12-31", A24, FILED24, start="2024-01-01")]
+    if restated23 is not None:
+        facts.append(edgar_fact(restated23, "2023-12-31", A24, FILED24, start="2023-01-01"))
+    return facts
+
+
+def balance(val23, val24):
+    return [edgar_fact(val23, "2023-12-31", A23, FILED23),
+            edgar_fact(val24, "2024-12-31", A24, FILED24)]
+
+
+def payload(**override):
+    """Two years of a full set of statements; a 4:1 share split in 2024.
+    `override` replaces US-GAAP tags (None removes one)."""
+    usd = {
+        "Revenues": flow(1000, 1200),
+        "CostOfRevenue": flow(600, 700),
+        "OperatingIncomeLoss": flow(200, 260),
+        "DepreciationDepletionAndAmortization": flow(40, 50),
+        "InterestExpense": flow(10, 12),
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest":
+            flow(190, 248),
+        "IncomeTaxExpenseBenefit": flow(40, 48),
+        "NetIncomeLoss": flow(150, 200),
+        "CashAndCashEquivalentsAtCarryingValue": balance(100, 150),
+        "InventoryNet": balance(80, 90),
+        "AssetsCurrent": balance(400, 500),
+        "Assets": balance(2000, 2400),
+        "LiabilitiesCurrent": balance(300, 400),
+        "LongTermDebtNoncurrent": balance(500, 550),
+        "LongTermDebtCurrent": balance(50, 60),
+        "CommercialPaper": balance(20, 25),
+        "Liabilities": balance(1200, 1400),
+        "StockholdersEquity": balance(800, 1000),
+        "LiabilitiesAndStockholdersEquity": balance(2000, 2400),
+        "NetCashProvidedByUsedInOperatingActivities": flow(220, 280),
+        "PaymentsToAcquirePropertyPlantAndEquipment": flow(70, 80),
+        "PaymentsOfDividends": flow(30, 40),
+        "PaymentsForRepurchaseOfCommonStock": flow(50, 60),
+    }
+    usd.update(override)
+    facts = {tag: {"units": {"USD": v}} for tag, v in usd.items() if v is not None}
+    # EPS 2023 = 4.00 as first reported, 1.00 after the 4:1 split (2024 report)
+    facts["EarningsPerShareDiluted"] = {"units": {"USD/shares": override.get(
+        "eps", flow(4.0, 1.25, restated23=1.0))}}
+    facts["CommonStockDividendsPerShareDeclared"] = {"units": {"USD/shares": flow(0.8, 0.25)}}
+    facts["WeightedAverageNumberOfDilutedSharesOutstanding"] = {
+        "units": {"shares": flow(37.5e6, 160e6)}}
+    return {"cik": 1, "entityName": "Test Corp", "facts": {"us-gaap": facts}}
+
+
+@pytest.fixture
+def export(tmp_path):
+    def run(prices: str | None = None, **override):
+        con = init_db(":memory:")
+        company = Company(company_id="cik:1", name="Test Corp", cik="1", ticker="TEST",
+                          accounting_standard="US-GAAP")
+        upsert_company(con, company)
+        upsert_rows(con, normalize_edgar(payload(**override), "cik:1"))
+        csv_path = None
+        if prices:
+            csv_path = tmp_path / "prices.csv"
+            csv_path.write_text(prices)
+        path = export_company(con, company, tmp_path / "t.xlsx", prices_csv=csv_path)
+        return load_workbook(path), load_workbook(path, data_only=True)
+    return run
+
+
+def rows(ws, min_row=5):
+    return {r[0].value: r for r in ws.iter_rows(min_row=min_row) if r[0].value}
+
+
+def test_layout(export):
+    wb, _ = export()
+    assert wb.sheetnames == SHEETS
+    inc = wb["Income statement"]
+    assert [c.value for c in inc[4]][:4] == ["Item", "Suomeksi", 2023, 2024]
+    assert inc.freeze_panes == "C5"
+    assert inc["A5"].value == "Revenue" and inc["B5"].value == "Liikevaihto"
+    assert inc["D5"].value == 1200 / 1e6  # millions
+    assert inc["A5"].font.name == "Calibri" and not wb["Summary"].sheet_view.showGridLines
+    assert wb["Summary"]["C2"].border.bottom.style == "medium"
+    assert len(wb["Summary"]._charts) == 6
+    assert wb["Sources"]["F4"].value.startswith("us-gaap:")
+
+
+def test_blank_results_are_text(tmp_path, export):
+    # an untyped empty result reads as 0 in previews such as Quick Look
+    export()
+    with zipfile.ZipFile(tmp_path / "t.xlsx") as z:
+        xml = "".join(z.read(n).decode() for n in z.namelist() if "worksheets/sheet" in n)
+    assert "</f><v></v>" in xml
+    assert not re.search(r'<c r="[A-Z]+\d+"(?: s="\d+")?><f>(?:(?!</f>).)*</f><v></v>', xml)
+
+
+def test_derived_rows_are_formulas(export):
+    wb, values = export()
+    inc, inc_v = rows(wb["Income statement"]), rows(values["Income statement"])
+    assert inc["EBITDA"][3].value.startswith("=IF(COUNT(")
+    assert inc_v["EBITDA"][3].value == pytest.approx(310 / 1e6)
+    assert inc_v["Gross profit"][3].value == pytest.approx(500 / 1e6)  # revenue − cost
+
+    bal_v = rows(values["Balance sheet"])
+    assert bal_v["Interest-bearing debt"][3].value == pytest.approx((550 + 60 + 25) / 1e6)
+    assert "of which commercial paper" in bal_v
+
+    cf_v = rows(values["Cash flow"])
+    assert cf_v["Free cash flow"][3].value == pytest.approx(200 / 1e6)
+    assert cf_v["Diluted EPS"][2].value == 4.0  # as first reported, matching that year's price
+    assert cf_v["Share-split factor (today's shares per share then)"][2].value == 4
+
+
+def test_ratios(export):
+    _, values = export()
+    r = rows(values["Ratios"])
+    assert r["Net margin"][3].value == pytest.approx(200 / 1200)
+    assert r["Quick ratio"][3].value == pytest.approx((500 - 90) / 400)
+    assert r["Quick ratio"][3].value <= r["Current ratio"][3].value
+    assert r["Gearing (liabilities to equity)"][3].value == pytest.approx(1400 / 1000)
+    assert r["Net gearing"][3].value == pytest.approx((635 - 150) / 1000)
+    roi = (248 + 12) / (((1000 + 635) + (800 + 570)) / 2)
+    assert r["Return on investment (ROI)"][3].value == pytest.approx(roi)
+    assert r["Revenue growth"][2].value in ("", None)  # no prior year
+
+
+def test_valuation_blank_without_prices(export):
+    wb, values = export()
+    v = rows(values["Valuation"])
+    for name in ("Share price (FY end)", "Market capitalisation", "P/E", "EV/EBITDA",
+                 "Dividend yield"):
+        assert all(c.value in ("", None) for c in v[name][2:]), name
+    assert v["Net debt"][3].value == pytest.approx((635 - 150) / 1e6)
+    # split-adjusted: 1.25 vs 4.00 / 4
+    assert v["EPS growth"][3].value == pytest.approx(1.25 / 1.0 - 1)
+    assert wb["Market data"]["C5"].fill.fgColor.rgb.endswith("FFF2CC")
+
+
+def test_valuation_with_prices(export):
+    prices = ("fiscal_year,price,currency,source,retrieved\n"
+              "2024,25,USD,test,2025-01-02\n"
+              "latest,30,USD,test,2025-03-01\n")
+    wb, values = export(prices)
+    v = rows(values["Valuation"])
+    assert v["P/E"][3].value == pytest.approx(25 / 1.25)
+    assert v["Market capitalisation"][3].value == pytest.approx(25 * 160)
+    assert v["P/E"][4].value == pytest.approx(30 / 1.25)  # Latest column
+    assert [c.value for c in wb["Valuation"][4]][4] == "Latest (2025-03-01)"
+    assert v["P/E"][2].value in ("", None)  # no 2023 price
+    summary = values["Summary"]
+    assert any(str(c.value).startswith("Price as of 2025-03-01") for c in summary["A"])
+
+
+def test_foreign_price_needs_fx_rate(export):
+    prices = "fiscal_year,price,currency,source,retrieved,fx_rate\n2024,25,EUR,test,,\n"
+    _, values = export(prices)
+    assert rows(values["Valuation"])["P/E"][3].value in ("", None)
+    prices = "fiscal_year,price,currency,source,retrieved,fx_rate\n2024,25,EUR,test,,1.1\n"
+    _, values = export(prices)
+    assert rows(values["Valuation"])["P/E"][3].value == pytest.approx(25 * 1.1 / 1.25)
+
+
+def test_debt_without_long_term_components(export):
+    # JPM-like: only short-term borrowings; used to crash
+    _, values = export(LongTermDebtNoncurrent=None, LongTermDebtCurrent=None,
+                       CommercialPaper=None, ShortTermBorrowings=balance(70, 80))
+    assert rows(values["Balance sheet"])["Interest-bearing debt"][3].value == \
+        pytest.approx(80 / 1e6)
+
+
+def test_debt_counts_commercial_paper_once(export):
+    _, values = export(ShortTermBorrowings=balance(70, 80))
+    # short-term borrowings (80) already include the commercial paper (25)
+    assert rows(values["Balance sheet"])["Interest-bearing debt"][3].value == \
+        pytest.approx((550 + 60 + 80) / 1e6)
+
+
+def test_debt_blank_when_long_term_debt_missing_that_year(export):
+    _, values = export(LongTermDebtNoncurrent=[edgar_fact(500, "2023-12-31", A23, FILED23)],
+                       LongTermDebtCurrent=None)
+    debt = rows(values["Balance sheet"])["Interest-bearing debt"]
+    assert debt[2].value == pytest.approx((500 + 20) / 1e6)
+    assert debt[3].value in ("", None)  # only commercial paper in 2024: would mislead
+
+
+def test_split_factor_snaps_to_split_ratio(export):
+    # restated EPS printed to the cent: 4.00 / 1.003 = 3.988 is a 4:1 split
+    _, values = export(eps=flow(4.0, 1.25, restated23=1.003))
+    cf = rows(values["Cash flow"])
+    assert cf["Share-split factor (today's shares per share then)"][2].value == 4
+    # a 10% restatement is not a split
+    _, values = export(eps=flow(4.0, 4.5, restated23=3.6))
+    cf = rows(values["Cash flow"])
+    assert cf["Share-split factor (today's shares per share then)"][2].value == 1
+
+
+def test_growth_blank_from_negative_base(export):
+    _, values = export(NetIncomeLoss=flow(-50, 200), PaymentsOfDividends=flow(30, 40))
+    assert rows(values["Ratios"])["Net income growth"][3].value in ("", None)
+    assert rows(values["Valuation"])["Payout ratio"][2].value in ("", None)
+
+
+@pytest.mark.parametrize("text", [
+    "\ufefffiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n",
+    "fiscal_year;price;currency;source;retrieved\n2024;25,0;USD;test;2025-01-02\n",
+])
+def test_price_file_formats(tmp_path, text):
+    path = tmp_path / "p.csv"
+    path.write_text(text, encoding="utf-8")
+    assert load_prices(path)["2024"]["price"] == 25.0
+
+
+@pytest.mark.parametrize(("text", "message"), [
+    ("fiscal_year,price\n2024,\"1,234.5\"\n", "not a number"),
+    ("fiscal_year,price,retrieved\n2024,25,26.9.2025\n", "YYYY-MM-DD"),
+    ("year,price\n2024,25\n", "missing column"),
+    ("fiscal_year,price\nFY24,25\n", "fiscal_year"),
+])
+def test_price_file_errors(tmp_path, text, message):
+    path = tmp_path / "p.csv"
+    path.write_text(text)
+    with pytest.raises(PriceFileError, match=message):
+        load_prices(path)
+
+
+def test_latest_price_after_split(export):
+    prices = ("fiscal_year,price,currency,source,retrieved,fx_rate,split_since_report\n"
+              "latest,10,USD,test,2025-03-01,,2\n")
+    _, values = export(prices)
+    assert rows(values["Valuation"])["P/E"][4].value == pytest.approx(20 / 1.25)
+
+
+def evaluate(formula, cells=None):
+    cells = cells or {}
+    return Evaluator(lambda sheet, row, col: cells.get((row, col))).evaluate(formula, "S")
+
+
+@pytest.mark.parametrize(("formula", "expected"), [
+    ("=1+2*3", 7), ("=-2^2", 4), ("=2^3^2", 64), ("=(1+2)&\"x\"", "3x"),
+    ("=IF(1>2,\"a\",\"b\")", "b"), ("=IFERROR(1/0,\"\")", ""),
+    ("=COUNT(A1,B1)", 1), ("=A1+B1", 5), ("=N(B1)", 0), ("=AVERAGE(A1:B1)", 5),
+    ("=B1=\"\"", True), ("=B1=0", True), ("=MAX(0,-3)", 0), ("=ROUND(2.345,2)", 2.35),
+    ("=PRODUCT(A1:C1)", 50), ("=AND(A1>0,C1<0)", False), ("=TEXT(5,\"0.0\")", "5.0"),
+    # Excel semantics that are easy to get wrong
+    ("=AVERAGE(B1,A1)", 5), ("=SUM(D1)", 0), ("=ROUND(1.005,2)", 1.01),
+    ("=TEXT(2.5,\"0\")", "3"), ("=\"v\"&(0.1+0.2)", "v0.3"), ("=IF(1,B1)", 0),
+    ("=COUNT(E1,A1)", 1),
+])
+def test_evaluator(formula, expected):
+    cells = {(1, 1): 5, (1, 3): 10, (1, 4): "text", (1, 5): XLError("#N/A")}
+    result = evaluate(formula, cells)
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        assert result == pytest.approx(expected)
+    else:
+        assert result == expected
+
+
+def test_evaluator_errors():
+    err = evaluate("=1/0")
+    assert isinstance(err, XLError) and err.code == "#DIV/0!"
+    assert evaluate("=\"a\"+1").code == "#VALUE!"

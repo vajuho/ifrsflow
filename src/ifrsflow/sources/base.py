@@ -8,10 +8,8 @@ from ifrsflow.models import Company, RawFiling
 class Source(Protocol):
     name: str
 
-    def can_handle(self, company: Company) -> bool:
-        """Return True if this source can provide data for the company."""
-        ...
+    def can_handle(self, company: Company) -> bool: ...
 
-    def fetch(self, company: Company) -> RawFiling:
-        """Fetch raw data, store it untouched under data/raw/, return a RawFiling."""
+    def fetch(self, company: Company, offline: bool = False) -> RawFiling:
+        """Store the raw payload untouched under data/raw/ (offline: reuse it)."""
         ...
