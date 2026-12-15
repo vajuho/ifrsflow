@@ -69,13 +69,13 @@ workbook covering the last 10 fiscal years.
 | `--out PATH` | Output file (default `exports/<ticker or name>.xlsx`) |
 | `--refresh` | Fetch the latest filings before exporting |
 | `--offline` | Use only stored raw data when fetching |
-| `--prices FILE` | Share prices for the valuation sheets (see below) |
+| `--prices FILE` | Share prices for the valuation sheets (default `prices/<ticker or name>.csv`, see below) |
 
 The workbook contains these sheets:
 
 | Sheet | Contents |
 |---|---|
-| Summary | Company details, key figures, latest valuation and charts: asset and funding composition, revenue allocation (omitted when operating income is not reported), revenue and net income, margins and equity ratio, P/E and EV/EBITDA |
+| Summary | Company details, key figures (including net gearing), latest valuation with diluted EPS, and charts: asset and funding composition, revenue allocation (omitted when operating income is not reported), revenue and net income, margins and equity ratio, P/E and EV/EBITDA |
 | Income statement, Balance sheet, Cash flow | Figures in millions with fiscal years as columns. EBITDA, gross profit (when not reported), interest-bearing debt and free cash flow are calculated |
 | Ratios | Profitability (including EBITDA margin and ROI), liquidity (current and quick ratio), leverage (equity ratio, debt ratio, liabilities-to-equity, net gearing) and growth |
 | Valuation | Market cap, EV, P/E, P/B, P/S, EV/EBITDA, EV/EBIT, earnings, dividend, free cash flow and shareholder yields, payout ratio, cash conversion, interest coverage, EPS growth, 5-year EPS CAGR and PEG, per year and for the latest price |
@@ -92,16 +92,24 @@ blank.
 ### Share prices
 
 XBRL filings do not contain share prices, so the valuation figures stay blank until
-prices are entered on the Market data sheet or supplied with `--prices`:
+prices are entered on the Market data sheet or in a prices file.
+
+The first `ifrsflow excel` run for a company writes `prices/<ticker or name>.csv`: one
+row per fiscal year with its year-end date, plus a `latest` row, with the price left
+empty. Fill in the closing prices and run the export again. Every later export reads
+the same file, so the prices survive a `--refresh`; prices typed into the workbook
+itself are lost when it is exported again. The file starts with a `sep=,` line so that
+Excel opens it in columns in any locale. `--prices FILE` reads another file instead.
 
 ```csv
-fiscal_year,price,currency,source,retrieved,fx_rate
-2025,123.45,USD,Nasdaq closing price,2025-12-01,
-latest,123.45,EUR,Nasdaq Helsinki closing price,2026-12-14,1.05
+fiscal_year,fiscal_year_end,price,currency,source,retrieved,fx_rate
+2025,2025-12-31,123.45,USD,Nasdaq closing price,2025-12-01,
+latest,,123.45,EUR,Nasdaq Helsinki closing price,2026-12-14,1.05
 ```
 
-The values above only illustrate the format. Semicolon-separated files with decimal
-commas, as saved by Excel in a Finnish locale, are also accepted.
+The values above only illustrate the format. `fiscal_year_end` is for reference and
+is not read. Semicolon-separated files with decimal commas, as saved by Excel in a
+Finnish locale, are also accepted.
 
 - Use the closing price as traded on that date, not a split-adjusted price history,
   so that it matches the per-share figures as originally reported.
@@ -114,7 +122,9 @@ commas, as saved by Excel in a Finnish locale, are also accepted.
 Per-share figures (EPS, dividend per share) and the diluted share count are shown as
 first reported in each year's own filing, so they match that year's share price. A
 share-split factor row on the Cash flow sheet restates them on the current share
-basis for the growth calculations.
+basis for the growth calculations. When a filing does not tag the diluted share count,
+it is calculated as net income / diluted EPS, which is accurate to the rounding of EPS
+(a note on the Sources sheet lists those years).
 
 ## Design
 
@@ -163,6 +173,14 @@ basis for the growth calculations.
   are not mapped, so some items can be missing. Validation flags missing revenue and
   total assets.
 - Banks and insurers do not report items such as cost of revenue and current assets.
+- Some ESEF filers (KONE, for example) tag their loans only as financial liabilities.
+  In a year when a company tags no non-current (or current) borrowings, the
+  non-current (or current) financial liabilities are counted as interest-bearing debt
+  instead, and are listed under it on the Balance sheet. They can include items such as
+  derivative liabilities.
+- Net debt and net gearing subtract only cash and cash equivalents. Companies that also
+  net short-term deposits and loan receivables in their own figures (KONE does) report
+  lower net debt than the workbook.
 - When a filer reports no total liabilities, the balance sheet check can only compare
   total assets with total liabilities and equity, and it is recorded as a skip.
 - Tickers map to the CIK in SEC's current ticker file. After a holding-company

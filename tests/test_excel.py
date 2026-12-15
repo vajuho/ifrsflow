@@ -5,7 +5,13 @@ import pytest
 from conftest import edgar_fact
 from openpyxl import load_workbook
 
-from ifrsflow.excel import SHEETS, PriceFileError, export_company, load_prices
+from ifrsflow.excel import (
+    SHEETS,
+    PriceFileError,
+    export_company,
+    load_prices,
+    write_price_template,
+)
 from ifrsflow.models import Company
 from ifrsflow.normalize import normalize_edgar
 from ifrsflow.storage import init_db, upsert_company, upsert_rows
@@ -29,9 +35,9 @@ def balance(val23, val24):
             edgar_fact(val24, "2024-12-31", A24, FILED24)]
 
 
-def payload(**override):
+def payload(ifrs=None, **override):
     """Two years of a full set of statements; a 4:1 share split in 2024.
-    `override` replaces US-GAAP tags (None removes one)."""
+    `override` replaces US-GAAP tags (None removes one); `ifrs` adds ifrs-full tags."""
     usd = {
         "Revenues": flow(1000, 1200),
         "CostOfRevenue": flow(600, 700),
@@ -64,19 +70,24 @@ def payload(**override):
     facts["EarningsPerShareDiluted"] = {"units": {"USD/shares": override.get(
         "eps", flow(4.0, 1.25, restated23=1.0))}}
     facts["CommonStockDividendsPerShareDeclared"] = {"units": {"USD/shares": flow(0.8, 0.25)}}
-    facts["WeightedAverageNumberOfDilutedSharesOutstanding"] = {
-        "units": {"shares": flow(37.5e6, 160e6)}}
-    return {"cik": 1, "entityName": "Test Corp", "facts": {"us-gaap": facts}}
+    shares = override.get("shares", flow(37.5e6, 160e6))
+    if shares is not None:
+        facts["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": shares}}
+    out = {"cik": 1, "entityName": "Test Corp", "facts": {"us-gaap": facts}}
+    if ifrs:
+        out["facts"]["ifrs-full"] = {tag: {"units": {"USD": v}} for tag, v in ifrs.items()}
+    return out
 
 
 @pytest.fixture
 def export(tmp_path):
-    def run(prices: str | None = None, **override):
+    def run(prices: str | None = None, ifrs=None, **override):
         con = init_db(":memory:")
         company = Company(company_id="cik:1", name="Test Corp", cik="1", ticker="TEST",
                           accounting_standard="US-GAAP")
         upsert_company(con, company)
-        upsert_rows(con, normalize_edgar(payload(**override), "cik:1"))
+        upsert_rows(con, normalize_edgar(payload(ifrs, **override), "cik:1"))
+        run.con, run.company = con, company
         csv_path = None
         if prices:
             csv_path = tmp_path / "prices.csv"
@@ -136,7 +147,7 @@ def test_ratios(export):
     assert r["Net margin"][3].value == pytest.approx(200 / 1200)
     assert r["Quick ratio"][3].value == pytest.approx((500 - 90) / 400)
     assert r["Quick ratio"][3].value <= r["Current ratio"][3].value
-    assert r["Gearing (liabilities to equity)"][3].value == pytest.approx(1400 / 1000)
+    assert r["Liabilities to equity"][3].value == pytest.approx(1400 / 1000)
     assert r["Net gearing"][3].value == pytest.approx((635 - 150) / 1000)
     roi = (248 + 12) / (((1000 + 635) + (800 + 570)) / 2)
     assert r["Return on investment (ROI)"][3].value == pytest.approx(roi)
@@ -278,3 +289,68 @@ def test_evaluator_errors():
     err = evaluate("=1/0")
     assert isinstance(err, XLError) and err.code == "#DIV/0!"
     assert evaluate("=\"a\"+1").code == "#VALUE!"
+
+
+def test_summary_shows_net_gearing_and_eps(export):
+    prices = "fiscal_year,price,currency,source,retrieved\nlatest,30,USD,test,2025-03-01\n"
+    _, values = export(prices)
+    summary = {r[0].value: r[1].value for r in values["Summary"].iter_rows(min_row=11)
+               if r[0].value}
+    assert summary["Net gearing / Nettovelkaantumisaste"] == pytest.approx((635 - 150) / 1000)
+    assert "Gearing / Velkaantumisaste" not in summary
+    assert summary["Diluted EPS / Tulos/osake"] == 1.25
+    assert summary["P/E"] == pytest.approx(30 / 1.25)
+
+
+def test_debt_from_financial_liabilities_when_no_borrowings(export):
+    # KONE tags its loans only as (other) financial liabilities
+    _, values = export(LongTermDebtNoncurrent=None, LongTermDebtCurrent=None,
+                       CommercialPaper=None,
+                       ifrs={"NoncurrentFinancialLiabilities": balance(500, 515),
+                             "OtherCurrentFinancialLiabilities": balance(300, 355)})
+    bal = rows(values["Balance sheet"])
+    assert bal["Interest-bearing debt"][3].value == pytest.approx((515 + 355) / 1e6)
+    assert any(str(k).startswith("of which current financial liabilities") for k in bal)
+    assert rows(values["Ratios"])["Net gearing"][3].value == pytest.approx((870 - 150) / 1000)
+
+
+def test_financial_liabilities_ignored_when_borrowings_tagged(export):
+    _, values = export(ifrs={"OtherCurrentFinancialLiabilities": balance(300, 355)})
+    bal = rows(values["Balance sheet"])
+    assert bal["Interest-bearing debt"][3].value == pytest.approx((550 + 60 + 25) / 1e6)
+    assert not any("financial liabilities" in str(k) for k in bal)
+
+
+def test_share_count_from_net_income_and_eps(export):
+    prices = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
+    _, values = export(prices, shares=None)
+    cf = rows(values["Cash flow"])
+    assert cf["Diluted shares (millions)"][3].value == pytest.approx(200 / 1e6 / 1.25)
+    assert cf["Diluted shares (millions)"][3].data_type == "n"
+    assert rows(values["Valuation"])["Market capitalisation"][3].value == \
+        pytest.approx(25 * 200 / 1e6 / 1.25)
+    assert any("net income / diluted EPS" in str(c.value) for c in values["Sources"]["A"])
+
+
+def test_price_template_round_trip(tmp_path, export):
+    export()
+    path = write_price_template(export.con, export.company, tmp_path / "p" / "TEST.csv")
+    lines = path.read_text().splitlines()
+    assert lines[0] == "sep=,"
+    assert lines[2].startswith("2023,2023-12-31,,USD")
+    assert lines[-1].startswith("latest,")
+    assert all(p["price"] is None for p in load_prices(path).values())
+    path.write_text(path.read_text().replace("2024,2024-12-31,,", "2024,2024-12-31,25,"))
+    assert load_prices(path)["2024"]["price"] == 25.0
+    with pytest.raises(FileExistsError):
+        write_price_template(export.con, export.company, path)
+
+
+def test_financial_liabilities_fill_only_the_untagged_side(export):
+    # KONE 2020: current borrowings tagged, non-current loans only as financial liabilities
+    _, values = export(LongTermDebtNoncurrent=None,
+                       ifrs={"OtherNoncurrentFinancialLiabilities": balance(240, 244),
+                             "OtherCurrentFinancialLiabilities": balance(9, 9)})
+    bal = rows(values["Balance sheet"])
+    assert bal["Interest-bearing debt"][3].value == pytest.approx((244 + 60 + 25) / 1e6)
+    assert not any(str(k).startswith("of which current financial") for k in bal)

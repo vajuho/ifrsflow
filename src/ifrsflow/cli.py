@@ -8,7 +8,7 @@ from pathlib import Path
 
 import requests
 
-from ifrsflow.excel import PriceFileError, export_company
+from ifrsflow.excel import PriceFileError, export_company, write_price_template
 from ifrsflow.http import ConfigError
 from ifrsflow.models import Company
 from ifrsflow.pipeline import ensure_ticker_map, ingest
@@ -96,12 +96,16 @@ def cmd_excel(args) -> int:
         else:
             company = Company(*stored)
         name = company.ticker or re.sub(r"[^A-Za-z0-9]+", "_", company.name).strip("_")
+        prices = Path(args.prices) if args.prices else Path("prices") / f"{name}.csv"
+        if not prices.exists() and not args.prices:
+            write_price_template(con, company, prices, years=args.years)
+            print(f"wrote {prices}: fill in the share prices (closing price on each fiscal "
+                  "year end, and a latest one), then run this again")
         path = export_company(con, company, Path(args.out or f"exports/{name}.xlsx"),
-                              years=args.years,
-                              prices_csv=Path(args.prices) if args.prices else None)
+                              years=args.years, prices_csv=prices)
     except EXPECTED_ERRORS as exc:
         sys.exit(f"error: {exc}")
-    print(f"saved {path}")
+    print(f"saved {path}" + (f" (prices from {prices})" if prices.exists() else ""))
     return 0
 
 
@@ -142,7 +146,9 @@ def main(argv: list[str] | None = None) -> None:
     xl.add_argument("--refresh", action="store_true", help="fetch the latest data first")
     xl.add_argument("--offline", action="store_true", help="use only data/raw/ when fetching")
     xl.add_argument("--prices", help="CSV of share prices: fiscal_year (or 'latest'), price, "
-                                     "currency, source, retrieved[, fx_rate]")
+                                     "currency, source, retrieved[, fx_rate] (default: "
+                                     "prices/<ticker or name>.csv, created as a template "
+                                     "if missing)")
     xl.set_defaults(func=cmd_excel)
 
     upd = sub.add_parser("update-tickers", help="download SEC's ticker -> CIK list")

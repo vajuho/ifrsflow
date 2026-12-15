@@ -53,8 +53,15 @@ TAB_COLOURS = {SUMMARY: NAVY, INCOME: ACCENT, BALANCE: ACCENT, CASHFLOW: ACCENT,
 
 PER_SHARE_ITEMS = {"eps_diluted", "dividends_per_share", "eps_next"}
 FIRST_REPORTED = {"eps_diluted", "dividends_per_share", "shares_diluted_avg"}
-DEBT_COMPONENTS = ["debt_noncurrent", "debt_current", "debt_total", "commercial_paper",
-                   "short_term_borrowings", "lease_noncurrent", "lease_current"]
+BORROWINGS = ["debt_noncurrent", "debt_current", "debt_total", "commercial_paper",
+              "short_term_borrowings"]
+# Financial liabilities stand in for the borrowings of one side (non-current or
+# current) in a year when none of that side's borrowings are tagged.
+FIN_LIABILITY_SIDES = {"fin_liab_noncurrent": ["debt_noncurrent", "debt_total"],
+                       "fin_liab_current": ["debt_current", "debt_total", "commercial_paper",
+                                            "short_term_borrowings"]}
+FIN_LIABILITIES = list(FIN_LIABILITY_SIDES)
+DEBT_COMPONENTS = [*BORROWINGS, *FIN_LIABILITIES, "lease_noncurrent", "lease_current"]
 
 
 def pt_to_px(pt: float) -> int:
@@ -85,6 +92,12 @@ COMPONENT_LABELS = {
     "lease_noncurrent": ("of which non-current lease liabilities",
                          "josta pitkäaikaiset vuokrasopimusvelat"),
     "lease_current": ("of which current lease liabilities", "josta lyhytaikaiset vuokrasopimusvelat"),
+    "fin_liab_noncurrent": (("of which non-current financial liabilities (years with no "
+                             "non-current borrowings tagged)"),
+                            "josta pitkäaikaiset rahoitusvelat (vuodet ilman lainatietoa)"),
+    "fin_liab_current": (("of which current financial liabilities (years with no current "
+                          "borrowings tagged)"),
+                         "josta lyhytaikaiset rahoitusvelat (vuodet ilman lainatietoa)"),
 }
 BALANCE_ROWS = [
     ("cash", "Cash and cash equivalents", "Rahavarat", ""),
@@ -279,20 +292,23 @@ RATIO_LIST = [
           "Total liabilities / Total assets", "Vieras pääoma / Taseen loppusumma",
           "Share of assets financed with debt and other liabilities.",
           "Kuinka suuri osa varoista on rahoitettu vieraalla pääomalla."),
-    Ratio("gearing", LV, "Gearing (liabilities to equity)", "Velkaantumisaste", PCT,
+    Ratio("liabilities_to_equity", LV, "Liabilities to equity",
+          "Vieraan ja oman pääoman suhde", PCT,
           _div("total_liabilities", "total_equity"),
           "Total liabilities / Total equity", "Vieras pääoma / Oma pääoma",
-          "Liabilities per unit of equity. Higher means more leverage and risk.",
-          "Kuinka paljon vierasta pääomaa on suhteessa omaan pääomaan. Mitä suurempi, sitä "
-          "velkaisempi yritys."),
-    Ratio("net_gearing", LV, "Net gearing", "Nettovelkaantumisaste", PCT,
+          "All liabilities per unit of equity, including non-interest-bearing ones such as "
+          "advances received and trade payables. Not the same as gearing: see Net gearing.",
+          "Kaikki velat, myös korottomat (saadut ennakot, ostovelat), suhteessa omaan pääomaan. "
+          "Ei ole velkaantumisaste (gearing): katso Nettovelkaantumisaste."),
+    Ratio("net_gearing", LV, "Net gearing", "Nettovelkaantumisaste (gearing)", PCT,
           lambda c: (f"({c.r('interest_bearing_debt')}-{c.r('cash')})/{c.r('total_equity')}",
                      [c.r("interest_bearing_debt"), c.r("cash"), c.r("total_equity")]),
           "(Interest-bearing debt − Cash) / Total equity",
           "(Korollinen vieras pääoma − rahavarat) / Oma pääoma",
-          "Interest-bearing debt net of cash, relative to equity. Negative = net cash.",
-          "Korolliset velat vähennettynä rahavaroilla suhteessa omaan pääomaan. "
-          "Negatiivinen = nettokassa."),
+          "Interest-bearing debt net of cash, relative to equity: the usual meaning of "
+          "gearing. Negative = net cash.",
+          "Korolliset velat vähennettynä rahavaroilla suhteessa omaan pääomaan; tavallinen "
+          "velkaantumisaste. Negatiivinen = nettokassa."),
     Ratio("revenue_growth", G, "Revenue growth", "Liikevaihdon kasvu-%", PCT, _growth("revenue"),
           "Revenue this year / Revenue last year − 1",
           "Liikevaihto tänä vuonna / liikevaihto edellisenä vuonna − 1",
@@ -367,6 +383,12 @@ VALUATION_LIST = [
           "Markkina-arvo + nettovelka + määräysvallattomien omistajien osuus",
           "Price of the whole business: owners' and lenders' claims together.",
           "Koko liiketoiminnan hinta: omistajien ja lainanantajien osuudet yhteensä."),
+    Ratio("eps", VM, "Diluted EPS", "Tulos/osake (laimennettu)", PER_SHARE,
+          lambda c: (c.r("eps_diluted"), [c.r("eps_diluted")]),
+          "Diluted EPS from the Cash flow sheet, as first reported",
+          "Laimennettu tulos per osake Cash flow -välilehdeltä, alkuperäisenä",
+          "Earnings per share, the denominator of P/E. Price = P/E × EPS.",
+          "Osakekohtainen tulos, P/E-luvun nimittäjä. Kurssi = P/E × tulos/osake."),
     Ratio("pe", VM, "P/E", "P/E-luku", MULT1, _positive_div(lambda c: c.price, "eps_diluted"),
           "Share price / Diluted EPS (blank if EPS ≤ 0)",
           "Osakekurssi / laimennettu tulos per osake (tyhjä, jos tulos ≤ 0)",
@@ -481,12 +503,21 @@ DERIVED_DEFINITIONS = [
      "asset base."), "Raha, joka jää jäljelle investointien jälkeen."),
     ("Interest-bearing debt", "Korollinen vieras pääoma",
      ("Borrowings (non-current + current, else long-term debt total) + "
-     "short-term borrowings (else commercial paper) + lease liabilities, as reported. Blank in a "
-     "year with no long-term debt figure if other years have one"),
+     "short-term borrowings (else commercial paper) + lease liabilities, as reported. With no "
+     "borrowings tagged on one side (non-current or current) in a year, that side's financial "
+     "liabilities stand in for them. "
+     "Blank in a year with no long-term debt figure if other years have one"),
      ("Lainat (pitkä- ja lyhytaikaiset, muuten pitkäaikainen velka yhteensä) + "
-     "muut lyhytaikaiset lainat (muuten yritystodistukset) + vuokrasopimusvelat"),
+     "muut lyhytaikaiset lainat (muuten yritystodistukset) + vuokrasopimusvelat; jos pitkä- tai "
+     "lyhytaikaisia lainoja ei ole merkitty, niiden sijaan saman puolen rahoitusvelat"),
      "Debt that carries interest. The components are listed under it on the Balance sheet.",
      "Velka, josta maksetaan korkoa. Erittely on taseessa rivin alla."),
+    ("Diluted shares", "Osakkeiden määrä, laimennettu",
+     "As reported; where not reported, Net income / Diluted EPS",
+     "Raportoitu; jos ei raportoitu, tilikauden tulos / laimennettu tulos per osake",
+     ("Average number of shares including dilution, used for market capitalisation. The "
+      "calculated count is accurate to the rounding of EPS."),
+     "Laimennettu keskimääräinen osakemäärä, jolla markkina-arvo lasketaan."),
     ("Share-split factor", "Osakesplit-kerroin",
      ("Product, from this year on, of (EPS as first reported / the same EPS in the next "
      "year's report), where that ratio is within 5% of a split ratio (2, 2.5, 3, 4, ... or 1/n)"),
@@ -509,7 +540,7 @@ KEY_FIGURES = [
     ("ROE / Oman pääoman tuotto-%", RATIOS, "roe", PCT),
     ("ROI / Sijoitetun pääoman tuotto-%", RATIOS, "roi", PCT),
     ("Equity ratio / Omavaraisuusaste", RATIOS, "equity_ratio", PCT),
-    ("Gearing / Velkaantumisaste", RATIOS, "gearing", PCT),
+    ("Net gearing / Nettovelkaantumisaste", RATIOS, "net_gearing", PCT),
     ("Current ratio", RATIOS, "current_ratio", MULT),
     ("Quick ratio", RATIOS, "quick_ratio", MULT),
 ]
@@ -517,6 +548,7 @@ VALUATION_FIGURES = [
     ("Share price / Osakekurssi", "price", PER_SHARE),
     ("Market cap / Markkina-arvo", "market_cap", AMT),
     ("EV / Yritysarvo", "ev", AMT),
+    ("Diluted EPS / Tulos/osake", "eps", PER_SHARE),
     ("P/E", "pe", MULT1),
     ("P/B", "pb", MULT1),
     ("EV/EBITDA", "ev_ebitda", MULT1),
@@ -588,6 +620,13 @@ def load_company(con: duckdb.DuckDBPyConnection, company_id: str, years: int) ->
     money = Counter(r[4] for r in latest if "/" not in r[4] and r[4] != "shares")
     data = CompanyData(kept, values, year_end, money.most_common(1)[0][0] if money else "",
                        [facts[k] for k in sorted(facts) if k[0] in kept])
+    derived = [fy for fy in kept if fy not in values.get("shares_diluted_avg", {})
+               and fy in values.get("eps_diluted", {})]
+    if derived:
+        data.notes.append(
+            f"Diluted share count not reported for {', '.join(map(str, derived))}: calculated as "
+            "net income / diluted EPS, accurate to the rounding of EPS. / Osakemäärä laskettu: "
+            "tilikauden tulos / laimennettu tulos per osake.")
     if not any(fy in values.get("inventories", {}) for fy in kept):
         values["inventories"] = {fy: 0.0 for fy in kept}
         data.notes.append("No inventory tag was reported in any year, so Inventories is shown "
@@ -608,6 +647,8 @@ def load_prices(path: Path | None) -> dict[str, dict]:
     if not path:
         return {}
     text = Path(path).read_text(encoding="utf-8-sig")
+    if text.lower().startswith("sep="):  # Excel's separator hint, as in the template
+        text = text.split("\n", 1)[1] if "\n" in text else ""
     header = next(iter(text.splitlines()), "")
     delimiter = ";" if header.count(";") > header.count(",") else ","
 
@@ -649,6 +690,29 @@ def load_prices(path: Path | None) -> dict[str, dict]:
             "split": number(row, "split_since_report", line),
         }
     return out
+
+
+PRICE_COLUMNS = ["fiscal_year", "fiscal_year_end", "price", "currency", "source", "retrieved",
+                 "fx_rate", "split_since_report"]
+
+
+def write_price_template(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
+                         years: int = 10) -> Path:
+    """A prices file to fill in: one row per fiscal year with its year-end date (the
+    day whose closing price is wanted), and a 'latest' row. Not overwritten."""
+    path = Path(path)
+    if path.exists():
+        raise FileExistsError(f"{path} already exists")
+    data = load_company(con, company.company_id, years)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        fh.write("sep=,\r\n")  # so that Excel splits the columns in any locale
+        w = csv.writer(fh)
+        w.writerow(PRICE_COLUMNS)
+        for fy in data.years:
+            w.writerow([fy, data.year_end[fy].isoformat(), "", data.currency, "", "", "", ""])
+        w.writerow(["latest", "", "", data.currency, "", "", "", ""])
+    return path
 
 
 class Book:
@@ -818,10 +882,24 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
         elif cp or stb:
             terms.append(f"N({cp or stb})")
         terms.extend(f"N({comps[k]})" for k in ("lease_noncurrent", "lease_current") if k in comps)
+        # financial liabilities, only where that side has no borrowings this year
+        for fin, borrowings in FIN_LIABILITY_SIDES.items():
+            if fin in comps:
+                present = [comps[k] for k in borrowings if k in comps]
+                terms.append(f"IF(COUNT({','.join(present)})>0,0,N({comps[fin]}))" if present
+                             else f"N({comps[fin]})")
         # Blank when nothing is reported that year, and when a company that reports
         # long-term debt in other years has none this year: a partial sum would mislead.
-        needed = long_term or list(comps.values())
+        needed = ([*long_term, *(comps[k] for k in FIN_LIABILITIES if k in comps)]
+                  or list(comps.values()))
         return f'IF(COUNT({",".join(needed)})=0,"",{"+".join(terms)})', [], '""'
+
+    def shares_diluted_avg(j):
+        """Where the share count is not tagged: net income / diluted EPS."""
+        if data.years[j] in data.values.get("shares_diluted_avg", {}):
+            return None
+        ni, eps = r("net_income", j), r("eps_diluted", j)
+        return f"{ni}/{eps}", [ni, eps], '""'
 
     def total_liabilities(j):
         if data.years[j] in data.values.get("total_liabilities", {}):
@@ -848,6 +926,7 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
                              [r("operating_income", j), r("depreciation_amortization", j)], '""'),
         "interest_bearing_debt": interest_bearing_debt,
         "total_liabilities": total_liabilities,
+        "shares_diluted_avg": shares_diluted_avg,
         "free_cash_flow": lambda j: (f"{r('operating_cash_flow', j)}-{r('capex', j)}",
                                      [r("operating_cash_flow", j), r("capex", j)], '""'),
         "split_factor": split_factor,
@@ -1218,8 +1297,16 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
     book.year_cols = [xl_col_to_name(2 + j) for j in range(len(data.years))]
 
     # every statement row number must be known before any formula is written
-    components = [(k, *COMPONENT_LABELS[k], "component") for k in DEBT_COMPONENTS
-                  if any(fy in data.values.get(k, {}) for fy in data.years)]
+    # Financial liabilities are shown only in years in which they are counted, so that
+    # the components listed always add up to interest-bearing debt.
+    for k, borrowings in FIN_LIABILITY_SIDES.items():
+        by_year = data.values.get(k, {})
+        for fy in [fy for fy in by_year if any(fy in data.values.get(b, {}) for b in borrowings)]:
+            del by_year[fy]
+
+    reported = [k for k in DEBT_COMPONENTS
+                if any(fy in data.values.get(k, {}) for fy in data.years)]
+    components = [(k, *COMPONENT_LABELS[k], "component") for k in reported]
     at = [row[0] for row in BALANCE_ROWS].index("interest_bearing_debt") + 1
     balance_rows = BALANCE_ROWS[:at] + components + BALANCE_ROWS[at:]
     for sheet, rows in ((INCOME, INCOME_ROWS), (BALANCE, balance_rows), (CASHFLOW, CASHFLOW_ROWS)):

@@ -145,6 +145,16 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
     ]),
     "lease_noncurrent": ("balance", ["ifrs-full:NoncurrentLeaseLiabilities"]),
     "lease_current": ("balance", ["ifrs-full:CurrentLeaseLiabilities"]),
+    # Some filers (e.g. KONE) tag their loans only as financial liabilities. The
+    # workbook uses these for interest-bearing debt only when no borrowings are tagged.
+    "fin_liab_noncurrent": ("balance", [
+        "ifrs-full:NoncurrentFinancialLiabilities",
+        "ifrs-full:OtherNoncurrentFinancialLiabilities",
+    ]),
+    "fin_liab_current": ("balance", [
+        "ifrs-full:CurrentFinancialLiabilities",
+        "ifrs-full:OtherCurrentFinancialLiabilities",
+    ]),
     "operating_cash_flow": ("cashflow", [
         "us-gaap:NetCashProvidedByUsedInOperatingActivities",
         "ifrs-full:CashFlowsFromUsedInOperatingActivities",
