@@ -116,7 +116,15 @@ def test_interim_report_is_not_annual(xbrl_json_payload):
     ("abc:LoansReceivable", False),
     ("abc:InterestExpenseOnBorrowings", False),
     ("ifrs-full:NoncurrentBorrowings", False),  # has its own item
-    ("ifrs-full:NoncurrentPortionOfNoncurrentBondsIssued", True),  # Volvo 2024, unused
+    ("ifrs-full:NoncurrentPortionOfNoncurrentBondsIssued", False),
+    ("ifrs-full:BondsIssued", True),  # SKF 2025: not split into current and non-current
+    ("airbus:LongtermFinancingLiabilities", True),
+    ("voltalia:LongtermFinancing", True),
+    ("tele2:InterestBearingCurrentLiabilities", True),
+    ("tele2:NonInterestBearingLiabilitiesNonCurrent", False),
+    ("KONE:InterestBearingNetDebtAtEndOfPeriod", False),
+    ("eric:RevaluationOfBorrowings", False),
+    ("HypoV:OfWhichDebtSecuritiesAtFairValueOption", False),  # a bank's assets
 ])
 def test_other_debt_tags(tag, is_debt):
     from ifrsflow.normalize import is_other_debt_tag

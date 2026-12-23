@@ -15,8 +15,8 @@ import duckdb
 from xlsxwriter.utility import xl_col_to_name
 
 from ifrsflow.company_data import PER_SHARE_ITEMS, CompanyData, load_company
+from ifrsflow.debt import DEBT_ITEMS
 from ifrsflow.models import Company
-from ifrsflow.normalize import COMPANY_DEBT, is_company_specific
 from ifrsflow.pricefile import load_prices
 from ifrsflow.ratios import (
     DERIVED_DEFINITIONS,
@@ -58,16 +58,7 @@ from ifrsflow.workbook import (
 
 log = logging.getLogger(__name__)
 
-BORROWINGS = ["debt_noncurrent", "debt_current", "debt_total", "commercial_paper",
-              "short_term_borrowings"]
-# Financial liabilities stand in for the borrowings of one side (non-current or
-# current) in a year when none of that side's borrowings are tagged.
-FIN_LIABILITY_SIDES = {"fin_liab_noncurrent": ["debt_noncurrent", "debt_total"],
-                       "fin_liab_current": ["debt_current", "debt_total", "commercial_paper",
-                                            "short_term_borrowings"]}
-FIN_LIABILITIES = list(FIN_LIABILITY_SIDES)
-DEBT_COMPONENTS = [*BORROWINGS, *FIN_LIABILITIES, "lease_noncurrent", "lease_current"]
-# Netted in net debt where reported (ifrs-full tags only, see normalize.ITEMS).
+# Adjustments to net debt, shown where reported (ifrs-full tags only, see normalize.ITEMS)
 NET_DEBT_ITEMS = ["deposits", "pension_liability", "pension_asset"]
 
 # statement rows: (key, English, Finnish, style), style one of
@@ -79,27 +70,42 @@ INCOME_ROWS = [
     ("operating_income", "Operating income (EBIT)", "Liikevoitto (liiketulos)", "total"),
     ("depreciation_amortization", "Depreciation and amortisation", "Poistot", ""),
     ("ebitda", "EBITDA", "Käyttökate", "total"),
-    ("interest_expense", "Interest expense", "Korkokulut", ""),
+    ("interest_expense", "Interest expense (or finance costs)", "Korkokulut (tai rahoituskulut)", ""),
     ("pretax_income", "Profit before tax", "Tulos ennen veroja", ""),
     ("income_tax", "Income tax", "Tuloverot", ""),
     ("net_income", "Net income (owners of parent)", "Tilikauden tulos (emoyhtiön omistajat)",
      "total_light"),
 ]
-COMPONENT_LABELS = {
+COMPONENT_LABELS = {  # debt.DEBT_ITEMS
     "debt_noncurrent": ("of which non-current borrowings", "josta pitkäaikaiset lainat"),
-    "debt_current": ("of which current borrowings", "josta lyhytaikaiset lainat"),
+    "debt_current": ("of which current portion of long-term borrowings",
+                     "josta pitkäaikaisten lainojen lyhytaikainen osuus"),
+    "debt_current_total": ("of which current borrowings", "josta lyhytaikaiset lainat"),
     "debt_total": ("of which long-term debt, total", "josta pitkäaikainen velka yhteensä"),
-    "commercial_paper": ("of which commercial paper", "josta yritystodistukset"),
     "short_term_borrowings": ("of which short-term borrowings", "josta muut lyhytaikaiset lainat"),
+    "commercial_paper": ("of which commercial paper", "josta yritystodistukset"),
+    "other_short_term_borrowings": ("of which other short-term borrowings",
+                                    "josta muut lyhytaikaiset lainat"),
+    "loans_noncurrent": ("of which non-current loans", "josta pitkäaikaiset rahalaitoslainat"),
+    "loans_current": ("of which current loans", "josta lyhytaikaiset rahalaitoslainat"),
+    "bonds_noncurrent": ("of which non-current bonds", "josta pitkäaikaiset joukkovelkakirjat"),
+    "bonds_current": ("of which current bonds", "josta lyhytaikaiset joukkovelkakirjat"),
+    "other_borrowings_noncurrent": ("of which other non-current borrowings",
+                                    "josta muut pitkäaikaiset lainat"),
+    "other_borrowings_current": ("of which other current borrowings",
+                                 "josta muut lyhytaikaiset lainat"),
+    "fin_liab_noncurrent": ("of which non-current financial liabilities",
+                            "josta pitkäaikaiset rahoitusvelat"),
+    "fin_liab_current": ("of which current financial liabilities",
+                         "josta lyhytaikaiset rahoitusvelat"),
+    "other_fin_liab_noncurrent": ("of which other non-current financial liabilities",
+                                  "josta muut pitkäaikaiset rahoitusvelat"),
+    "other_fin_liab_current": ("of which other current financial liabilities",
+                               "josta muut lyhytaikaiset rahoitusvelat"),
     "lease_noncurrent": ("of which non-current lease liabilities",
                          "josta pitkäaikaiset vuokrasopimusvelat"),
     "lease_current": ("of which current lease liabilities", "josta lyhytaikaiset vuokrasopimusvelat"),
-    "fin_liab_noncurrent": (("of which non-current financial liabilities (years with no "
-                             "non-current borrowings tagged)"),
-                            "josta pitkäaikaiset rahoitusvelat (vuodet ilman lainatietoa)"),
-    "fin_liab_current": (("of which current financial liabilities (years with no current "
-                          "borrowings tagged)"),
-                         "josta lyhytaikaiset rahoitusvelat (vuodet ilman lainatietoa)"),
+    "lease_total": ("of which lease liabilities", "josta vuokrasopimusvelat"),
 }
 NET_DEBT_LABELS = {
     "deposits": ("Current deposits, loan receivables and investments",
@@ -108,6 +114,7 @@ NET_DEBT_LABELS = {
     "pension_asset": ("Defined-benefit pension assets", "Eläkesaamiset"),
 }
 NET_DEBT_ROW = ("net_debt", "Net debt", "Nettovelka", "total_light")
+ADJUSTED_NET_DEBT_ROW = ("adjusted_net_debt", "Adjusted net debt", "Oikaistu nettovelka", "total")
 BALANCE_ROWS = [
     ("cash", "Cash and cash equivalents", "Rahavarat", ""),
     ("inventories", "Inventories", "Vaihto-omaisuus", ""),
@@ -137,6 +144,8 @@ CASHFLOW_ROWS = [
      "Markkina-arvon osakemäärä (milj.)", "helper"),
     ("eps_next", "Diluted EPS as shown in next year's report",
      "Tulos/osake seuraavan vuoden raportissa", "helper"),
+    ("split_step", "Share split before next year's report", "Osakesplit ennen seuraavaa raporttia",
+     "helper"),
     ("split_factor", "Share-split factor (today's shares per share then)",
      "Osakesplit-kerroin (nykyisiä osakkeita per silloinen osake)", "helper"),
 ]
@@ -191,45 +200,20 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
                 [r("revenue", j), r("cost_of_revenue", j)], '""')
 
     def interest_bearing_debt(j):
-        comps = {k: r(k, j) for k in DEBT_COMPONENTS if k in book.rows[BALANCE]}
-        if not comps:
+        components = [r(k, j) for k in DEBT_ITEMS if k in book.rows[BALANCE]]
+        if not components:
             return '""', [], '""'
-        split = [comps[k] for k in ("debt_noncurrent", "debt_current") if k in comps]
-        long_term = [*split, *([comps["debt_total"]] if "debt_total" in comps else [])]
-        terms = []
-        if split and "debt_total" in comps:
-            terms.append(f"IF(COUNT({','.join(split)})>0,{'+'.join(f'N({x})' for x in split)},"
-                         f"N({comps['debt_total']}))")
-        elif long_term:
-            terms.extend(f"N({x})" for x in long_term)
-        cp, stb = comps.get("commercial_paper"), comps.get("short_term_borrowings")
-        if cp and stb:  # short-term borrowings usually include commercial paper
-            terms.append(f"IF(COUNT({stb})=1,N({stb}),N({cp}))")
-        elif cp or stb:
-            terms.append(f"N({cp or stb})")
-        terms.extend(f"N({comps[k]})" for k in ("lease_noncurrent", "lease_current") if k in comps)
-        # financial liabilities, only where that side has no borrowings this year
-        for fin, borrowings in FIN_LIABILITY_SIDES.items():
-            if fin in comps:
-                present = [comps[k] for k in borrowings if k in comps]
-                terms.append(f"IF(COUNT({','.join(present)})>0,0,N({comps[fin]}))" if present
-                             else f"N({comps[fin]})")
-        # Blank when nothing is reported that year, and when a company that reports
-        # long-term debt in other years has none this year: a partial sum would mislead.
-        needed = ([*long_term, *(comps[k] for k in FIN_LIABILITIES if k in comps)]
-                  or list(comps.values()))
-        return f'IF(COUNT({",".join(needed)})=0,"",{"+".join(terms)})', [], '""'
+        refs = f"{components[0]}:{components[-1].split('!')[1]}"  # adjacent rows
+        return f'IF(COUNT({refs})=0,"",SUM({refs}))', [], '""'
 
-    def net_debt(j):
-        ibd, cash = r("interest_bearing_debt", j), r("cash", j)
-        expr = f"{ibd}-{cash}"
-        rows = book.rows[BALANCE]
+    def adjusted_net_debt(j):
+        expr, rows = r("net_debt", j), book.rows[BALANCE]
         if "pension_liability" in rows:  # net deficit only; a surplus is not cash
             pa = f"-N({r('pension_asset', j)})" if "pension_asset" in rows else ""
             expr += f"+MAX(0,N({r('pension_liability', j)}){pa})"
         if "deposits" in rows:
             expr += f"-N({r('deposits', j)})"
-        return expr, [ibd, cash], '""'
+        return expr, [r("net_debt", j)], '""'
 
     def shares_diluted_avg(j):
         """Where the share count is not tagged: net income / diluted EPS."""
@@ -242,27 +226,21 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
         if data.years[j] in data.values.get("total_liabilities", {}):
             return None
         tle, te = r("total_liabilities_and_equity", j), r("total_equity", j)
-        return f"{tle}-{te}", [tle, te], '""'
+        mezzanine = data.get("temporary_equity", data.years[j])  # neither debt nor equity
+        return f"{tle}-{te}" + (f"-{mezzanine!r}" if mezzanine else ""), [tle, te], '""'
 
     def split_factor(j):
-        """Snap the EPS ratio between two reports to a split ratio (n:1, 3:2 or 1:n)."""
-        if j == len(cols) - 1:
-            return "1", [], "1"
-        eps, nxt = r("eps_diluted", j), r("eps_next", j)
-        x = f"({eps}/{nxt})"
-        halves = f"(ROUND(2*{x},0)/2)"
-        whole_inv = f"ROUND(1/{x},0)"
-        step = (f"IFERROR(IF(COUNT({eps},{nxt})<2,1,"
-                f"IF({x}>=1.45,IF(ABS({x}/{halves}-1)<0.05,{halves},1),"
-                f"IF(AND({x}>0,{x}<=0.69),IF(ABS({x}*{whole_inv}-1)<0.05,1/{whole_inv},1),1))),1)")
-        return f"{step}*{r('split_factor', j + 1)}", [], "1"
+        step = r("split_step", j)
+        return (step if j == len(cols) - 1 else f"{step}*{r('split_factor', j + 1)}"), [], "1"
 
     return {
         "gross_profit": gross_profit,
         "ebitda": lambda j: (f"{r('operating_income', j)}+{r('depreciation_amortization', j)}",
                              [r("operating_income", j), r("depreciation_amortization", j)], '""'),
         "interest_bearing_debt": interest_bearing_debt,
-        "net_debt": net_debt,
+        "net_debt": lambda j: (f"{r('interest_bearing_debt', j)}-{r('cash', j)}",
+                               [r("interest_bearing_debt", j), r("cash", j)], '""'),
+        "adjusted_net_debt": adjusted_net_debt,
         "total_liabilities": total_liabilities,
         "shares_diluted_avg": shares_diluted_avg,
         "market_cap_shares": lambda j: (
@@ -288,7 +266,7 @@ def _statement(book: Book, sheet: str, rows: list[tuple], data: CompanyData, for
         indent = {"indent": 1} if minor else {}
         book.put(sheet, r, 1, en, bold=total, **fill, **top, **muted, **indent)
         book.put(sheet, r, 2, fi, italic=True, font_color=GREY, **fill, **top, **indent)
-        fmt = PER_SHARE if key in PER_SHARE_ITEMS else MULT if key == "split_factor" else AMT
+        fmt = PER_SHARE if key in PER_SHARE_ITEMS else MULT if key.startswith("split_") else AMT
         for j, fy in enumerate(data.years):
             style = dict(num_format=fmt, align="right", bold=total, **fill, **top, **muted)
             built = formulas[key](j) if key in formulas else None
@@ -334,9 +312,9 @@ def _definitions(book: Book) -> None:
     s = DEFINITIONS
     _title(book, s, "How the ratios are calculated / Miten tunnusluvut lasketaan",
            "Average = (opening + closing balance) / 2; the first year uses the closing balance. "
-           "Growth rates, payout ratio and cash conversion are blank when the base is zero or "
-           "negative. Kasvuprosentit, osingonjakosuhde ja kassavirtakonversio jäävät tyhjiksi, "
-           "jos vertailuluku on nolla tai negatiivinen. Keskiarvo = (vuoden alku + loppu) / 2; "
+           "A ratio is blank when it would be divided by zero or by a negative number, or when "
+           "the previous year is missing. Tunnusluku jää tyhjäksi, jos jakaja olisi nolla tai "
+           "negatiivinen tai edellinen vuosi puuttuu. Keskiarvo = (vuoden alku + loppu) / 2; "
            "ensimmäisenä vuonna käytetään vuoden lopun arvoa.")
     _header_row(book, s, 4, ["Ratio", "Tunnusluku", "Formula", "Kaava", "What it tells",
                              "Mitä se kertoo"], numeric_from=99)
@@ -624,12 +602,6 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
     book.style(s, 2, range(1, 10), bottom=2, bottom_color=NAVY)
 
 
-def _company_debt_tag(data: CompanyData, fy: int) -> str | None:
-    """The company-specific tag that holds the year's borrowings, if any."""
-    return next((row[5] for row in data.sources
-                 if row[0] == fy and row[2] == COMPANY_DEBT), None)
-
-
 def _missing_inputs(book: Book, data: CompanyData, ctx: Ctx, price_key: str, fy: int) -> str:
     """A formula listing the inputs a blank valuation ratio lacks in this column, built
     from the cells themselves, so it follows prices typed into the workbook too."""
@@ -640,28 +612,26 @@ def _missing_inputs(book: Book, data: CompanyData, ctx: Ctx, price_key: str, fy:
     def blank(key):
         return f"COUNT({ctx.r(key)})<1"
 
-    tag = _company_debt_tag(data, fy)
-    if tag is None:
-        debt = "no interest-bearing debt tagged"
-    elif is_company_specific(tag):
-        debt = f"interest-bearing debt only in company-specific tags ({tag})"
-    else:
-        debt = f"borrowings only partly tagged ({tag}), so not summed"
+    debt = data.debt.get(fy)
+    no_debt = (debt.problem if debt else None) or "none tagged"
+    basic = data.get("eps_basic", fy)
+    only_basic = f"; only basic EPS is reported, {basic:.2f}" if basic is not None else ""
     eps, ebitda = ctx.r("eps_diluted"), ctx.r("ebitda")
     parts = [
         (f'IF(COUNT({price})<1,"; no {when} share price",'
         f'IF(COUNT({converted})<1,"; no FX rate for the "&{ccy}&" price",""))'),
-        (f'IF({blank("eps_diluted")},"; no diluted EPS (P/E, earnings yield)",'
+        (f'IF({blank("eps_diluted")},"; no diluted EPS (P/E, earnings yield{only_basic})",'
         f'IF({eps}<=0,"; EPS ≤ 0 (P/E left blank)",""))'),
         (f'IF({blank("market_cap_shares")},"; no share count (market cap, EV, P/B, P/S, '
         f'yields)","")'),
-        f'IF({blank("interest_bearing_debt")},"; {debt} (net debt, EV)","")',
+        f'IF({blank("interest_bearing_debt")},"; no interest-bearing debt (net debt, EV): {no_debt}","")',
         f'IF({blank("cash")},"; no cash figure (net debt, EV)","")',
         (f'IF({blank("ebitda")},"; no EBITDA: "&IF({blank("operating_income")},'
         f'"operating income","depreciation and amortisation")&" not reported (EV/EBITDA)",'
         f'IF({ebitda}<=0,"; EBITDA ≤ 0 (EV/EBITDA left blank)",""))'),
         f'IF({blank("dividends_per_share")},"; no dividend per share (dividend yield)","")',
-        f'IF({blank("equity_parent")},"; no equity of owners of parent (P/B)","")',
+        (f'IF({blank("equity_parent")},"; no equity of owners of parent (P/B)",'
+         f'IF({ctx.r("equity_parent")}<=0,"; equity ≤ 0 (P/B left blank)",""))'),
         f'IF({blank("free_cash_flow")},"; no free cash flow (FCF yield)","")',
     ]
     return f"=MID({'&'.join(parts)},3,999)"
@@ -687,20 +657,13 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
     book.year_cols = [xl_col_to_name(2 + j) for j in range(len(data.years))]
 
     # every statement row number must be known before any formula is written
-    # Financial liabilities are shown only in years in which they are counted, so that
-    # the components listed always add up to interest-bearing debt.
-    for k, borrowings in FIN_LIABILITY_SIDES.items():
-        by_year = data.values.get(k, {})
-        for fy in [fy for fy in by_year if any(fy in data.values.get(b, {}) for b in borrowings)]:
-            del by_year[fy]
-
-    reported = [k for k in DEBT_COMPONENTS
-                if any(fy in data.values.get(k, {}) for fy in data.years)]
-    components = [(k, *COMPONENT_LABELS[k], "component") for k in reported]
+    components = [(k, *COMPONENT_LABELS[k], "component") for k in DEBT_ITEMS
+                  if k in data.values]
     at = [row[0] for row in BALANCE_ROWS].index("interest_bearing_debt") + 1
-    netted = [(k, *NET_DEBT_LABELS[k], "") for k in NET_DEBT_ITEMS
-              if any(fy in data.values.get(k, {}) for fy in data.years)]
-    balance_rows = BALANCE_ROWS[:at] + components + netted + [NET_DEBT_ROW] + BALANCE_ROWS[at:]
+    adjustments = [(k, *NET_DEBT_LABELS[k], "component") for k in NET_DEBT_ITEMS
+                   if k in data.values]
+    balance_rows = [*BALANCE_ROWS[:at], *components, NET_DEBT_ROW, *adjustments,
+                    ADJUSTED_NET_DEBT_ROW, *BALANCE_ROWS[at:]]
     for sheet, rows in ((INCOME, INCOME_ROWS), (BALANCE, balance_rows), (CASHFLOW, CASHFLOW_ROWS)):
         for i, (key, *_) in enumerate(rows):
             book.rows[sheet][key] = 5 + i
@@ -718,8 +681,9 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
 
     def ctx(j: int, price_key: str | None = None) -> Ctx:
         price = f"'{MARKET}'!H{book.rows[MARKET][price_key]}" if price_key else None
-        return Ctx(book, book.year_cols[j], book.year_cols[j - 1] if j else None,
-                   book.year_cols, price)
+        column = dict(zip(data.years, book.year_cols))
+        fy = data.years[j]
+        return Ctx(book, column[fy], column.get(fy - 1), column.get(fy - 5), price)
 
     _ratio_sheet(book, RATIOS, RATIO_LIST, "Ratios / Tunnusluvut",
                  "Every value is a formula: click a cell to see the calculation. Kaikki arvot "

@@ -4,7 +4,7 @@ Every filing keeps its own version of each figure (including restated prior
 years), so the data can be queried two ways:
 
 * ``financials_latest``: the most recently filed value for each period. A value
-  tagged with one of ``normalize.SUBSTITUTE_TAGS`` counts only when no filing
+  tagged with a substitute (``normalize.SUBSTITUTE_TAGS``) counts only when no filing
   reports that period with a proper tag.
 * ``financials_as_of(DATE '2020-06-30')``: only what had been filed by that date
   (point-in-time, no look-ahead bias).
@@ -72,7 +72,7 @@ CREATE OR REPLACE VIEW financials_latest AS
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (
         PARTITION BY company_id, period_end, item
-        ORDER BY source_tag IN ({substitutes}), filed_date DESC, filing_id DESC) AS rn
+        ORDER BY (item, source_tag) IN ({substitutes}), filed_date DESC, filing_id DESC) AS rn
     FROM financials_versions
 ) WHERE rn = 1;
 
@@ -80,11 +80,11 @@ CREATE OR REPLACE MACRO financials_as_of(as_of) AS TABLE
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (
         PARTITION BY company_id, period_end, item
-        ORDER BY source_tag IN ({substitutes}), filed_date DESC, filing_id DESC) AS rn
+        ORDER BY (item, source_tag) IN ({substitutes}), filed_date DESC, filing_id DESC) AS rn
     FROM financials_versions
     WHERE filed_date <= as_of
 ) WHERE rn = 1;
-""".format(substitutes=", ".join(f"'{t}'" for t in SUBSTITUTE_TAGS))
+""".format(substitutes=", ".join(f"('{item}', '{tag}')" for item, tag in SUBSTITUTE_TAGS))
 
 DEFAULT_DB = "data/processed/ifrsflow.duckdb"
 

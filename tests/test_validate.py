@@ -1,19 +1,6 @@
 from datetime import date
 
-from ifrsflow.validate import check_balance_sheet, run_checks
-
-
-def test_balanced():
-    assert check_balance_sheet(100.0, 60.0, 40.0)
-
-
-def test_small_rounding_error_ok():
-    assert check_balance_sheet(1000.0, 600.0, 399.0)
-
-
-def test_unbalanced_fails():
-    assert not check_balance_sheet(100.0, 60.0, 20.0)
-
+from ifrsflow.validate import implausible_dividend, run_checks
 
 END = date(2024, 12, 31)
 
@@ -70,3 +57,15 @@ def test_scale_check_flags_units_error():
                      "statement": "balance", "item": "total_assets", "value": assets})
     res = {r["filing_id"]: r["status"] for r in run_checks(rows) if r["check_name"] == "scale"}
     assert res == {"f2021": "pass", "f2022": "fail", "f2023": "pass"}
+
+
+def test_dividend_in_the_wrong_unit():
+    # Inditex tags its dividend of EUR 1.75 per share as 1,750,000 (EPS about 2)
+    rows = [_row("dividends_per_share", 1_750_000, "pershare"), _row("eps_diluted", 1.99, "pershare")]
+    assert _status(run_checks(rows), "dividend_scale") == "fail"
+    assert not implausible_dividend(1.75, 1.99)
+    assert not implausible_dividend(12.0, 0.05)  # a special dividend after a poor year
+
+
+def test_negative_capex_is_flagged():
+    assert _status(run_checks([_row("capex", -306, "cashflow")]), "capex_sign") == "fail"

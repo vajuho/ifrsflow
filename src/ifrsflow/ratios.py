@@ -12,8 +12,8 @@ class Ctx:
     """Cell references for one column of the Ratios or Valuation sheet."""
     book: Book
     col: str                  # statement column for this year
-    prev: str | None          # previous year's statement column
-    cols: list[str]           # all statement year columns, oldest first
+    prev: str | None          # previous year's statement column, if that year is stored
+    five_back: str | None     # the same for five years earlier
     price: str | None = None  # Market data price cell (Valuation only)
 
     def r(self, key: str) -> str:
@@ -21,10 +21,6 @@ class Ctx:
 
     def p(self, key: str) -> str:
         return self.book.ref(key, self.prev)
-
-    def back(self, key: str, years: int) -> str | None:
-        i = self.cols.index(self.col) - years
-        return self.book.ref(key, self.cols[i]) if i >= 0 else None
 
     def v(self, key: str) -> str:
         """Another Valuation row, same column."""
@@ -52,17 +48,13 @@ def _div(a: str, b: str) -> Calc:
     return lambda c: (f"{c.r(a)}/{c.r(b)}", [c.r(a), c.r(b)])
 
 
-def _positive_div(top: Callable[[Ctx], str], bottom_key: str) -> Calc:
-    """top / bottom, blank when bottom <= 0: multiples and payout ratios of a loss
-    mean nothing."""
+def _positive_div(top: str | Callable[[Ctx], str], bottom_key: str) -> Calc:
+    """top / bottom, blank when bottom <= 0: dividing by a loss or by negative equity
+    gives a number that looks fine and means nothing."""
     def calc(c: Ctx):
-        t, b = top(c), c.r(bottom_key)
+        t, b = c.r(top) if isinstance(top, str) else top(c), c.r(bottom_key)
         return f'IF({b}<=0,"",{t}/{b})', [t, b]
     return calc
-
-
-def _over_positive(a: str, b: str) -> Calc:
-    return _positive_div(lambda c: c.r(a), b)
 
 
 def _growth(key: str, split_adjusted: bool = False) -> Calc:
@@ -81,13 +73,16 @@ def _growth(key: str, split_adjusted: bool = False) -> Calc:
 
 
 def _return_on_average(numerator: str, balance: str) -> Calc:
-    """numerator / average(opening, closing); without an opening balance, closing only."""
+    """numerator / average(opening, closing); without an opening balance, closing only.
+    Blank when either balance is zero or negative."""
     def calc(c: Ctx):
-        cur = c.r(balance)
-        avg = cur
-        if c.prev:
-            avg = f"IF(COUNT({c.p(balance)})=1,AVERAGE({c.p(balance)},{cur}),{cur})"
-        return f"{c.r(numerator)}/{avg}", [c.r(numerator), cur]
+        num, cur = c.r(numerator), c.r(balance)
+        if not c.prev:
+            return f'IF({cur}<=0,"",{num}/{cur})', [num, cur]
+        opening = c.p(balance)
+        average = f"IF(COUNT({opening})=1,AVERAGE({opening},{cur}),{cur})"
+        negative = f"OR({cur}<=0,AND(COUNT({opening})=1,{opening}<=0))"
+        return f'IF({negative},"",{num}/{average})', [num, cur]
     return calc
 
 
@@ -98,7 +93,7 @@ def _roi(c: Ctx):
     if c.prev:
         pte, pibd = c.p("total_equity"), c.p("interest_bearing_debt")
         capital = f"IF(COUNT({pte},{pibd})=2,AVERAGE({pte}+{pibd},{te}+{ibd}),{te}+{ibd})"
-    return f"({pbt}+{interest})/{capital}", [pbt, interest, te, ibd]
+    return f'IF({te}<=0,"",({pbt}+{interest})/{capital})', [pbt, interest, te, ibd]
 
 
 P, LQ, LV, G = ("Profitability / Kannattavuus", "Liquidity / Maksuvalmius",
@@ -172,20 +167,28 @@ RATIO_LIST = [
           "Kuinka suuri osa varoista on rahoitettu vieraalla pääomalla."),
     Ratio("liabilities_to_equity", LV, "Liabilities to equity",
           "Vieraan ja oman pääoman suhde", PCT,
-          _div("total_liabilities", "total_equity"),
+          _positive_div("total_liabilities", "total_equity"),
           "Total liabilities / Total equity", "Vieras pääoma / Oma pääoma",
           "All liabilities per unit of equity, including non-interest-bearing ones such as "
           "advances received and trade payables. Not the same as gearing: see Net gearing.",
           "Kaikki velat, myös korottomat (saadut ennakot, ostovelat), suhteessa omaan pääomaan. "
           "Ei ole velkaantumisaste (gearing): katso Nettovelkaantumisaste."),
     Ratio("net_gearing", LV, "Net gearing", "Nettovelkaantumisaste (gearing)", PCT,
-          _div("net_debt", "total_equity"),
-          "Net debt (Balance sheet) / Total equity",
-          "Nettovelka (tase) / Oma pääoma",
-          "Interest-bearing debt net of cash, deposits and pension items, relative to "
-          "equity: the usual meaning of gearing. Negative = net cash.",
-          "Korolliset velat vähennettynä rahavaroilla suhteessa omaan pääomaan; tavallinen "
-          "velkaantumisaste. Negatiivinen = nettokassa."),
+          _positive_div("net_debt", "total_equity"),
+          "Net debt / Total equity (blank if equity ≤ 0)",
+          "Nettovelka / Oma pääoma (tyhjä, jos oma pääoma ≤ 0)",
+          "Interest-bearing debt less cash, relative to equity. Negative = net cash.",
+          "Korolliset velat vähennettynä rahavaroilla suhteessa omaan pääomaan. "
+          "Negatiivinen = nettokassa."),
+    Ratio("adjusted_net_gearing", LV, "Net gearing, adjusted net debt",
+          "Nettovelkaantumisaste, oikaistu nettovelka", PCT,
+          _positive_div("adjusted_net_debt", "total_equity"),
+          "Adjusted net debt / Total equity (blank if equity ≤ 0)",
+          "Oikaistu nettovelka / Oma pääoma (tyhjä, jos oma pääoma ≤ 0)",
+          "Also counts pension deficits as debt and current deposits and investments as "
+          "cash. KONE reports its gearing this way.",
+          "Laskee myös eläkevajeen velaksi ja lyhytaikaiset talletukset ja sijoitukset "
+          "rahavaroiksi. KONE raportoi velkaantumisasteensa näin."),
     Ratio("revenue_growth", G, "Revenue growth", "Liikevaihdon kasvu-%", PCT, _growth("revenue"),
           "Revenue this year / Revenue last year − 1",
           "Liikevaihto tänä vuonna / liikevaihto edellisenä vuonna − 1",
@@ -218,13 +221,14 @@ def _ev(c: Ctx):
 
 def _shareholder_yield(c: Ctx):
     div, buy, mc = c.r("dividends_paid"), c.r("share_buybacks"), c.v("market_cap")
-    return f'IF(COUNT({div},{buy})=0,"",(N({div})+N({buy}))/{mc})', [mc]
+    return f"({div}+N({buy}))/{mc}", [div, mc]
 
 
 def _eps_cagr(c: Ctx):
-    old, old_f = c.back("eps_diluted", 5), c.back("split_factor", 5)
-    if old is None:
+    if not c.five_back:
         return None
+    old = c.book.ref("eps_diluted", c.five_back)
+    old_f = c.book.ref("split_factor", c.five_back)
     eps, f = c.r("eps_diluted"), c.r("split_factor")
     return (f'IF(OR({eps}<=0,{old}<=0),"",(({eps}/{f})/({old}/{old_f}))^(1/5)-1)',
             [eps, old, f, old_f])
@@ -251,10 +255,8 @@ VALUATION_LIST = [
           "Mihin osakemarkkinat arvostavat yhtiön oman pääoman."),
     Ratio("net_debt", MV, "Net debt", "Nettovelka", AMT,
           lambda c: (c.r("net_debt"), [c.r("net_debt")]),
-          "Net debt from the Balance sheet: Interest-bearing debt + net pension deficit − "
-          "Cash − current deposits, loan receivables and investments",
-          "Nettovelka taseelta: korollinen vieras pääoma + eläkevaje − rahavarat − "
-          "lyhytaikaiset talletukset ja lainasaamiset",
+          "Interest-bearing debt − Cash, from the Balance sheet",
+          "Korollinen vieras pääoma − rahavarat, taseelta",
           "Debt left if all cash were used to repay it. Negative = net cash.",
           "Velka, joka jää, jos kaikki rahavarat käytetään lainojen maksuun. "
           "Negatiivinen = nettokassa."),
@@ -277,10 +279,9 @@ VALUATION_LIST = [
           "Kuinka monen vuoden tulosta osakkeen hinta vastaa. Pienempi = edullisempi. "
           "P/E ei ole mielekäs, jos tulos on negatiivinen."),
     Ratio("pb", VM, "P/B", "P/B-luku", MULT1,
-          lambda c: (f"{c.v('market_cap')}/{c.r('equity_parent')}",
-                     [c.v("market_cap"), c.r("equity_parent")]),
-          "Market cap / Equity of owners of parent",
-          "Markkina-arvo / emoyhtiön omistajien oma pääoma",
+          _positive_div(lambda c: c.v("market_cap"), "equity_parent"),
+          "Market cap / Equity of owners of parent (blank if equity ≤ 0)",
+          "Markkina-arvo / emoyhtiön omistajien oma pääoma (tyhjä, jos ≤ 0)",
           "Price paid per unit of book equity.",
           "Kuinka monta kertaa kirjanpidon oma pääoma osakkeista maksetaan."),
     Ratio("ps", VM, "P/S", "P/S-luku", MULT1,
@@ -314,7 +315,7 @@ VALUATION_LIST = [
           "Cash dividend received per unit of price paid.",
           "Kuinka paljon osinkoa saa suhteessa osakkeen hintaan."),
     Ratio("payout", SR, "Payout ratio", "Osingonjakosuhde", PCT,
-          _over_positive("dividends_paid", "net_income"),
+          _positive_div("dividends_paid", "net_income"),
           "Dividends paid / Net income", "Maksetut osingot / tilikauden tulos",
           "Share of profit paid out as dividends.",
           "Kuinka suuri osa tuloksesta jaetaan osinkoina."),
@@ -326,24 +327,26 @@ VALUATION_LIST = [
           "Kuinka paljon vapaata kassavirtaa yritys tuottaa suhteessa markkina-arvoonsa."),
     Ratio("shareholder_yield", SR, "Shareholder yield", "Osakkeenomistajan kokonaistuotto-%", PCT,
           _shareholder_yield,
-          "(Dividends paid + Buybacks) / Market cap",
-          "(Maksetut osingot + takaisinostot) / markkina-arvo",
+          "(Dividends paid + Buybacks) / Market cap; blank if no dividends are tagged, while "
+          "untagged buybacks count as 0",
+          "(Maksetut osingot + takaisinostot) / markkina-arvo; tyhjä, jos osinkoja ei ole "
+          "raportoitu",
           "Cash returned to owners through dividends and buybacks, per unit of market value.",
           "Osinkoina ja takaisinostoina omistajille palautettu raha suhteessa markkina-arvoon."),
     Ratio("cash_conversion", QR, "Cash conversion", "Kassavirtakonversio", PCT,
-          _over_positive("free_cash_flow", "net_income"),
+          _positive_div("free_cash_flow", "net_income"),
           "Free cash flow / Net income", "Vapaa kassavirta / tilikauden tulos",
           "How much of the reported profit turns into free cash. Around 100% or more is healthy.",
           "Kuinka suuri osa tuloksesta muuttuu vapaaksi kassavirraksi. Noin 100 % tai yli "
           "on terve."),
     Ratio("interest_coverage", QR, "Interest coverage", "Korkojen kattavuus", MULT1,
-          _div("operating_income", "interest_expense"),
+          _positive_div("operating_income", "interest_expense"),
           "Operating income / Interest expense", "Liikevoitto / korkokulut",
           "How many times operating profit covers the interest bill.",
           "Kuinka moninkertaisesti liikevoitto kattaa korkokulut."),
     Ratio("net_debt_ebitda", QR, "Net debt / EBITDA", "Nettovelka / käyttökate", MULT,
-          lambda c: (f"{c.v('net_debt')}/{c.r('ebitda')}", [c.v("net_debt"), c.r("ebitda")]),
-          "Net debt / EBITDA", "Nettovelka / käyttökate",
+          _positive_div(lambda c: c.v("net_debt"), "ebitda"),
+          "Net debt / EBITDA (blank if EBITDA ≤ 0)", "Nettovelka / käyttökate (tyhjä, jos ≤ 0)",
           "Years of EBITDA needed to repay net debt. Above about 3x is high.",
           "Kuinka monen vuoden käyttökatteella nettovelka maksettaisiin. Yli noin 3 on korkea."),
     Ratio("eps_growth", PG, "EPS growth", "Tulos/osake muutos-%", PCT,
@@ -382,27 +385,30 @@ DERIVED_DEFINITIONS = [
      "Liiketoiminnan rahavirta − investoinnit", ("Cash left after maintaining and growing the "
      "asset base."), "Raha, joka jää jäljelle investointien jälkeen."),
     ("Interest-bearing debt", "Korollinen vieras pääoma",
-     ("Borrowings (non-current + current, else long-term debt total) + "
-     "short-term borrowings (else commercial paper) + lease liabilities, as reported. With no "
-     "borrowings tagged on one side (non-current or current) in a year, that side's financial "
-     "liabilities stand in for them. "
-     "Blank in a year with no long-term debt figure if other years have one"),
-     ("Lainat (pitkä- ja lyhytaikaiset, muuten pitkäaikainen velka yhteensä) + "
-     "muut lyhytaikaiset lainat (muuten yritystodistukset) + vuokrasopimusvelat; jos pitkä- tai "
-     "lyhytaikaisia lainoja ei ole merkitty, niiden sijaan saman puolen rahoitusvelat"),
-     "Debt that carries interest. The components are listed under it on the Balance sheet.",
-     "Velka, josta maksetaan korkoa. Erittely on taseessa rivin alla."),
-    ("Net debt", "Nettovelka",
-     ("Interest-bearing debt + MAX(0, Pension liabilities − Pension assets) − Cash − "
-      "Current deposits, loan receivables and investments; items not reported count as 0. "
-      "Blank if interest-bearing debt or cash is blank"),
-     ("Korollinen vieras pääoma + MAX(0, eläkevelvoitteet − eläkesaamiset) − rahavarat − "
-      "lyhytaikaiset talletukset, lainasaamiset ja sijoitukset"),
-     ("Follows how IFRS filers such as KONE report it. Only ifrs-full tags are read for the "
-      "deposit and pension items, so for US filers net debt is debt − cash. A net pension "
-      "surplus is not subtracted. Deposits may come from the broader 'other current "
-      "financial assets' tag (see the Sources sheet)."),
-     ("Kuten IFRS-yhtiöt (esim. KONE) sen raportoivat. Eläkeylijäämää ei vähennetä.")),
+     ("Sum of the components listed under it on the Balance sheet: borrowings and lease "
+      "liabilities, all from one annual report. If no borrowings are tagged, financial "
+      "liabilities stand in for them. US filers' operating leases are not included. Blank when "
+      "part of the debt is tagged in a way the program does not recognise"),
+     ("Taseessa rivin alla lueteltujen erien summa: lainat ja vuokrasopimusvelat samasta "
+      "vuosiraportista. Jos lainoja ei ole merkitty, käytetään rahoitusvelkoja. Tyhjä, jos osa "
+      "veloista on merkitty tavalla, jota ohjelma ei tunnista"),
+     ("Debt that carries interest. The Sources sheet says why it is blank in a year; a partial "
+      "sum would look right and be too low."),
+     "Velka, josta maksetaan korkoa. Osasumma näyttäisi oikealta mutta olisi liian pieni."),
+    ("Net debt", "Nettovelka", "Interest-bearing debt − Cash",
+     "Korollinen vieras pääoma − rahavarat",
+     ("The plain definition, the same for every company. Companies often use their own, so "
+      "their published figure can differ."),
+     "Sama määritelmä kaikille yhtiöille; yhtiöiden omat luvut voivat poiketa tästä."),
+    ("Adjusted net debt", "Oikaistu nettovelka",
+     ("Net debt + MAX(0, Pension liabilities − Pension assets) − Current deposits, loan "
+      "receivables and investments; items not reported count as 0"),
+     ("Nettovelka + MAX(0, eläkevelvoitteet − eläkesaamiset) − lyhytaikaiset talletukset, "
+      "lainasaamiset ja sijoitukset"),
+     ("Close to how KONE reports net debt. Only ifrs-full tags are read for the adjustments, "
+      "so for US filers it equals net debt. A pension surplus is not subtracted. Deposits may "
+      "come from the broader 'other current financial assets' tag (see the Sources sheet)."),
+     "Lähellä KONEen tapaa raportoida nettovelka. Eläkeylijäämää ei vähennetä."),
     ("Diluted shares", "Osakkeiden määrä, laimennettu",
      "As reported; where not reported, Net income / Diluted EPS",
      "Raportoitu; jos ei raportoitu, tilikauden tulos / laimennettu tulos per osake",
@@ -419,10 +425,11 @@ DERIVED_DEFINITIONS = [
       "deducted. Blank for most ESEF filers, which do not tag it."),
      "Osakemäärä, jolla markkina-arvo lasketaan, kuten yhtiöt itse laskevat sen."),
     ("Share-split factor", "Osakesplit-kerroin",
-     ("Product, from this year on, of (EPS as first reported / the same EPS in the next "
-     "year's report), where that ratio is within 5% of a split ratio (2, 2.5, 3, 4, ... or 1/n)"),
-     ("Tulo tästä vuodesta eteenpäin luvuista (tulos/osake alkuperäisenä / sama luku seuraavan "
-     "vuoden raportissa), kun suhde on splitin kokoinen"),
+     ("Product, from this year on, of the splits found between two reports: EPS as first "
+      "reported / the same EPS in the next year's report, where that is a usual split ratio "
+      "(2, 3, 4, 10, ... or 1/n) within rounding"),
+     ("Tulo tästä vuodesta eteenpäin raporttien välillä havaituista spliteistä (tulos/osake "
+      "alkuperäisenä / sama luku seuraavan vuoden raportissa)"),
      ("How many of today's shares one share was at the time. Per-share figures are shown as "
      "first reported, matching that year's share price; growth rates divide by this factor."),
      ("Montako nykyistä osaketta yksi silloinen osake vastaa. Osakekohtaiset luvut näytetään "

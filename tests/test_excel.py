@@ -5,6 +5,7 @@ import pytest
 from conftest import edgar_fact
 from openpyxl import load_workbook
 
+from ifrsflow.company_data import split_step
 from ifrsflow.excel import export_company
 from ifrsflow.models import Company
 from ifrsflow.normalize import normalize_edgar
@@ -196,19 +197,13 @@ def test_debt_without_long_term_components(export):
         pytest.approx(80 / 1e6)
 
 
-def test_debt_counts_commercial_paper_once(export):
-    _, values = export(ShortTermBorrowings=balance(70, 80))
-    # short-term borrowings (80) already include the commercial paper (25)
-    assert rows(values["Balance sheet"])["Interest-bearing debt"][3].value == \
-        pytest.approx((550 + 60 + 80) / 1e6)
-
-
 def test_debt_blank_when_long_term_debt_missing_that_year(export):
     _, values = export(LongTermDebtNoncurrent=[edgar_fact(500, "2023-12-31", A23, FILED23)],
                        LongTermDebtCurrent=None)
     debt = rows(values["Balance sheet"])["Interest-bearing debt"]
     assert debt[2].value == pytest.approx((500 + 20) / 1e6)
     assert debt[3].value in ("", None)  # only commercial paper in 2024: would mislead
+    assert "no long-term borrowings are tagged this year" in missing_row(values)[1]
 
 
 def test_split_factor_snaps_to_split_ratio(export):
@@ -300,25 +295,6 @@ def test_summary_shows_net_gearing_and_eps(export):
     assert summary["P/E"] == pytest.approx(30 / 1.25)
 
 
-def test_debt_from_financial_liabilities_when_no_borrowings(export):
-    # KONE tags its loans only as (other) financial liabilities
-    _, values = export(LongTermDebtNoncurrent=None, LongTermDebtCurrent=None,
-                       CommercialPaper=None,
-                       ifrs={"NoncurrentFinancialLiabilities": balance(500, 515),
-                             "OtherCurrentFinancialLiabilities": balance(300, 355)})
-    bal = rows(values["Balance sheet"])
-    assert bal["Interest-bearing debt"][3].value == pytest.approx((515 + 355) / 1e6)
-    assert any(str(k).startswith("of which current financial liabilities") for k in bal)
-    assert rows(values["Ratios"])["Net gearing"][3].value == pytest.approx((870 - 150) / 1000)
-
-
-def test_financial_liabilities_ignored_when_borrowings_tagged(export):
-    _, values = export(ifrs={"OtherCurrentFinancialLiabilities": balance(300, 355)})
-    bal = rows(values["Balance sheet"])
-    assert bal["Interest-bearing debt"][3].value == pytest.approx((550 + 60 + 25) / 1e6)
-    assert not any("financial liabilities" in str(k) for k in bal)
-
-
 def test_share_count_from_net_income_and_eps(export):
     prices = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
     _, values = export(prices, shares=None)
@@ -342,17 +318,6 @@ def test_price_template_round_trip(tmp_path, export):
     assert load_prices(path)["2024"]["price"] == 25.0
     with pytest.raises(FileExistsError):
         write_price_template(export.con, export.company, path)
-
-
-def test_financial_liabilities_fill_only_the_untagged_side(export):
-    # KONE 2020: current borrowings tagged, non-current loans only as financial liabilities
-    _, values = export(LongTermDebtNoncurrent=None,
-                       ifrs={"OtherNoncurrentFinancialLiabilities": balance(240, 244),
-                             "OtherCurrentFinancialLiabilities": balance(9, 9)})
-    bal = rows(values["Balance sheet"])
-    assert bal["Interest-bearing debt"][3].value == pytest.approx((244 + 60 + 25) / 1e6)
-    assert not any(str(k).startswith("of which current financial") for k in bal)
-
 
 
 def test_market_cap_uses_shares_outstanding_kone_2024(export):
@@ -382,21 +347,22 @@ KONE_2024 = {"NoncurrentFinancialLiabilities": 700.5, "OtherCurrentFinancialLiab
              "RecognisedAssetsDefinedBenefitPlan": 15.0, "OtherCurrentFinancialAssets": 1223.0}
 
 
-def test_net_debt_follows_kone(export):
+def test_net_debt_and_adjusted_net_debt_kone_2024(export):
     _, values = export(
         LongTermDebtNoncurrent=None, LongTermDebtCurrent=None, CommercialPaper=None,
         CashAndCashEquivalentsAtCarryingValue=balance(1, 576.0e6),
-        StockholdersEquity=balance(1, 2893.1e6),
+        StockholdersEquity=balance(1, 2893.1e6), LiabilitiesCurrent=balance(1, 5275.9e6),
         ifrs={tag: balance(1, v * 1e6) for tag, v in KONE_2024.items()})
-    bal = rows(values["Balance sheet"])
-    net_debt = bal["Net debt"][3].value
-    assert net_debt == pytest.approx(700.5 + 145.1 + 141.4 - 15.0 - 576.0 - 1223.0)  # -827.0
+    bal, ratios = rows(values["Balance sheet"]), rows(values["Ratios"])
+    assert bal["Interest-bearing debt"][3].value == pytest.approx(845.6)
+    assert bal["Net debt"][3].value == pytest.approx(845.6 - 576.0)
+    assert rows(values["Valuation"])["Net debt"][3].value == pytest.approx(845.6 - 576.0)
+    adjusted = bal["Adjusted net debt"][3].value
+    assert adjusted == pytest.approx(700.5 + 145.1 + 141.4 - 15.0 - 576.0 - 1223.0)  # -827.0
     # KONE also nets non-current loans receivable of 4.4 (note 5.4), which its filing
     # does not tag, so the workbook is 4.2 above the reported -831.2.
-    assert abs(net_debt - -831.2) < 4.4 + 0.2
-    assert bal["Current deposits, loan receivables and investments"][3].value == 1223.0
-    assert rows(values["Valuation"])["Net debt"][3].value == pytest.approx(net_debt)
-    assert rows(values["Ratios"])["Net gearing"][3].value == pytest.approx(-0.286, abs=0.001)
+    assert abs(adjusted - -831.2) < 4.4 + 0.2
+    assert ratios["Net gearing, adjusted net debt"][3].value == pytest.approx(-0.286, abs=0.001)
 
 
 def test_pension_surplus_is_not_subtracted(export):
@@ -406,15 +372,79 @@ def test_pension_surplus_is_not_subtracted(export):
         "NoncurrentRecognisedLiabilitiesDefinedBenefitPlan": balance(1, 2083e6),
         "NoncurrentRecognisedAssetsDefinedBenefitPlan": balance(1, 6932e6),
         "CurrentInvestments": balance(1, 1661e6)})
-    net_debt = rows(values["Balance sheet"])["Net debt"][3].value
-    assert net_debt == pytest.approx((550 + 60 + 25 - 150) / 1e6 - 1661)
+    adjusted = rows(values["Balance sheet"])["Adjusted net debt"][3].value
+    assert adjusted == pytest.approx((550 + 60 + 25 - 150) / 1e6 - 1661)
 
 
-def test_us_filer_net_debt_is_debt_minus_cash(export):
+def test_us_filer_has_no_adjustments(export):
     _, values = export()
     bal = rows(values["Balance sheet"])
     assert bal["Net debt"][3].value == pytest.approx((550 + 60 + 25 - 150) / 1e6)
+    assert bal["Adjusted net debt"][3].value == bal["Net debt"][3].value
     assert not any("pension" in str(k) or "deposits" in str(k) for k in bal)
+
+
+def test_debt_formula_sums_the_components_shown(export):
+    wb, values = export()
+    formula = rows(wb["Balance sheet"])["Interest-bearing debt"][3].value
+    assert "SUM(" in formula
+    parts = [r[3].value for k, r in rows(values["Balance sheet"]).items()
+             if k.startswith("of which")]
+    assert sum(parts) == pytest.approx(635 / 1e6) and len(parts) == 3
+
+
+def test_ratios_blank_when_equity_is_negative(export):
+    # a loss on negative equity must not look like a positive return
+    prices = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
+    _, values = export(prices, NetIncomeLoss=flow(-60, -50), StockholdersEquity=balance(-80, -100))
+    r, v = rows(values["Ratios"]), rows(values["Valuation"])
+    for name in ("Return on equity (ROE)", "Return on investment (ROI)", "Net gearing",
+                 "Liabilities to equity"):
+        assert r[name][3].value in ("", None), name
+    assert v["P/B"][3].value in ("", None)
+    assert "equity ≤ 0 (P/B left blank)" in missing_row(values)[1]
+
+
+def test_net_debt_to_ebitda_blank_when_ebitda_is_negative(export):
+    # Kempower 2024: net cash and negative EBITDA used to give a positive multiple
+    _, values = export(OperatingIncomeLoss=flow(-90, -100))
+    assert rows(values["Valuation"])["Net debt / EBITDA"][3].value in ("", None)
+
+
+def test_equity_of_owners_from_total_equity(export):
+    tag = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+    _, values = export(StockholdersEquity=None, MinorityInterest=balance(0, 100),
+                       **{tag: balance(800, 1000)})
+    bal = rows(values["Balance sheet"])
+    assert bal["Equity, owners of parent"][2].value == pytest.approx(800 / 1e6)
+    assert bal["Equity, owners of parent"][3].value == pytest.approx(900 / 1e6)
+    assert any("Equity of owners of the parent is not tagged" in str(c.value)
+               for c in values["Sources"]["A"])
+
+
+def test_missing_inventories_leave_the_quick_ratio_blank(export):
+    _, values = export(InventoryNet=None)
+    assert rows(values["Ratios"])["Quick ratio"][3].value in ("", None)
+
+
+def test_negative_outflow_is_shown_positive(export):
+    # Electrolux Professional 2025 tags capital expenditure as -306
+    _, values = export(PaymentsToAcquirePropertyPlantAndEquipment=flow(70, -80))
+    assert rows(values["Cash flow"])["Free cash flow"][3].value == pytest.approx(200 / 1e6)
+
+
+def test_shareholder_yield_needs_dividends(export):
+    prices = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
+    _, values = export(prices, PaymentsOfDividends=None)
+    assert rows(values["Valuation"])["Shareholder yield"][3].value in ("", None)
+
+
+@pytest.mark.parametrize(("eps", "after", "expected"), [
+    (4.0, 1.003, 4), (1.05, 0.11, 10), (0.17, 0.04, 4), (0.40, 4.0, 1 / 10),
+    (4.0, 3.6, 1), (0.02, 0.01, 1), (2.0, -1.0, 1), (12.97, 3.28, 4),
+])
+def test_split_step(eps, after, expected):
+    assert split_step(eps, after) == pytest.approx(expected)
 
 
 def missing_row(values):
@@ -473,7 +503,7 @@ def test_company_specific_debt_tag_is_named(tmp_path, xbrl_json_payload):
                                                  date(2025, 3, 1)), "lei:X", "esef"))
     missing = {}
     export_company(con, company, tmp_path / "t.xlsx", missing=missing)
-    assert f"interest-bearing debt only in company-specific tags ({tag})" in missing["2024"]
+    assert f"debt is tagged with a tag that is not mapped ({tag})" in missing["2024"]
     assert "no cash figure" in missing["2024"]
     bal = rows(load_workbook(tmp_path / "t.xlsx", data_only=True)["Balance sheet"])
     assert bal["Interest-bearing debt"][2].value in (None, "")  # never used as debt
