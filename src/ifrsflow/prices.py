@@ -36,9 +36,10 @@ import duckdb
 import requests
 from dotenv import load_dotenv
 
-from ifrsflow.excel import PRICE_COLUMNS, load_company
+from ifrsflow.company_data import load_company
 from ifrsflow.http import ConfigError, HttpClient, default_client
 from ifrsflow.models import Company
+from ifrsflow.pricefile import PRICE_COLUMNS
 
 EODHD_API = "https://eodhd.com/api"
 OPENFIGI_SEARCH = "https://api.openfigi.com/v3/search"

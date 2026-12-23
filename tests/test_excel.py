@@ -5,16 +5,12 @@ import pytest
 from conftest import edgar_fact
 from openpyxl import load_workbook
 
-from ifrsflow.excel import (
-    SHEETS,
-    PriceFileError,
-    export_company,
-    load_prices,
-    write_price_template,
-)
+from ifrsflow.excel import export_company
 from ifrsflow.models import Company
 from ifrsflow.normalize import normalize_edgar
+from ifrsflow.pricefile import PriceFileError, load_prices, write_price_template
 from ifrsflow.storage import init_db, upsert_company, upsert_rows
+from ifrsflow.workbook import SHEETS
 from ifrsflow.xlformula import Evaluator, XLError
 
 A23, A24 = "0000000001-24-000001", "0000000001-25-000001"
