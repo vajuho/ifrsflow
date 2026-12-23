@@ -243,7 +243,7 @@ def test_european_companies_work_without_sec_contact(tmp_path, monkeypatch):
     tickers = tmp_path / "tickers.json"
     found = find_company("Euro", ticker_path=tickers, directory=Registry())
     assert (found.name, found.country) == ("Euro Oyj", "FI")
-    with pytest.raises(CompanyNotFoundError, match="Only European companies were searched"):
+    with pytest.raises(CompanyNotFoundError, match="US companies could not be searched: SEC_USER_AGENT"):
         find_company("AAPL", ticker_path=tickers, directory=Registry())
     with pytest.raises(CompanyNotFoundError, match="offline"):
         find_company("Euro", offline=True, ticker_path=tickers)

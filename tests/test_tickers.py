@@ -112,7 +112,7 @@ def test_names_that_only_contain_the_query_are_suggested():
     ("NOVO NORDISK A S", "novo nordisk"), ("Enel S.p.A.", "enel"), ("Aktiebolaget Volvo", "volvo"),
     ("Ørsted A/S", "orsted"), ("Société Générale S.A.", "societe generale"),
     ("Telefonaktiebolaget LM Ericsson (publ)", "telefonaktiebolaget lm ericsson"),
-    ("The Group", "the group"), ("ΟΤΕ", "οτε"),
+    ("The Company", "the company"), ("Novo Holdings A/S", "novo holdings"), ("ΟΤΕ", "οτε"),
 ])
 def test_normalize_name(name, expected):
     assert normalize_name(name) == expected

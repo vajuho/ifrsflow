@@ -13,6 +13,7 @@ from ifrsflow.models import Company
 from ifrsflow.normalize import detect_standard, normalize
 from ifrsflow.resolver import (
     DEFAULT_TICKER_FILE,
+    AmbiguousCompanyError,
     CompanyNotFoundError,
     Directory,
     NoDirectory,
@@ -74,9 +75,10 @@ def find_company(query: str, offline: bool = False, ticker_path: Path = DEFAULT_
         if offline:
             raise CompanyNotFoundError(f"{exc} (offline: only stored companies and SEC's "
                                        "ticker list were searched)") from None
-        if problem and not is_identifier(query):
-            raise CompanyNotFoundError(f"{exc}. Only European companies were searched, because "
-                                       f"{problem}") from None
+        if problem and not isinstance(exc, AmbiguousCompanyError) and not is_identifier(query):
+            raise CompanyNotFoundError(
+                f"{query!r} was not found among European companies (check the spelling), and US "
+                f"companies could not be searched: {problem}") from None
         raise
     if problem:
         log.warning("US companies were not searched: SEC_USER_AGENT is missing from .env")

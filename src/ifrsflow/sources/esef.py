@@ -156,7 +156,8 @@ class EsefSource:
         http = self._http or default_client()
         filings = self._list_filings(http, company.lei)
         if not filings:
-            raise LookupError(f"filings.xbrl.org has no reports by {company.name} ({company.lei})")
+            raise LookupError(f"filings.xbrl.org has no reports by {company.name} ({company.lei}). "
+                              "If it is also listed in the US, try its US ticker")
         skipped = []
         annual: list[str] = []  # listed period ends of the annual reports found so far
         by_period = candidates(filings)

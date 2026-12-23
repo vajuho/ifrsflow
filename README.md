@@ -15,8 +15,8 @@ ifrsflow excel KONE
   report and tag behind each reported figure.
 - **Live formulas.** Every ratio is an Excel formula, so you can click it and see how it is
   calculated.
-- **Blank instead of wrong.** When a figure is missing or incomplete, the cell stays empty
-  and the workbook says why.
+- **Blank instead of wrong.** When a figure is missing or incomplete, the cell stays empty.
+  For debt and valuation the workbook also says why.
 - **English and Finnish.** Rows and ratio definitions are in both languages.
 
 It covers US companies (from [SEC EDGAR](https://www.sec.gov/edgar)) and many European ones
@@ -72,15 +72,19 @@ prices are not in annual reports. Fill in `prices/KONE_OYJ.csv` by hand:
 | 2025 | 2025-12-31 | 60.56 | EUR | KONE year-end report | 2025-12-30 |
 | latest | | *today's price* | EUR | *where you got it* | *its date* |
 
-or let `ifrsflow prices KONE` fill it from [EODHD](https://eodhd.com) (needs a free key in
-`.env`, see [prices](docs/methodology.md#share-prices)). Then run step 1 again.
+The file has two more columns, `fx_rate` and `split_since_report`, which can usually stay
+empty ([when to use them](docs/methodology.md#share-prices)).
+
+Or let `ifrsflow prices KONE` fill it from [EODHD](https://eodhd.com) (needs a free key in
+`.env`, see
+[prices](docs/methodology.md#from-eodhd)). Then run step 1 again.
 
 **Which name to use.** A company name, US ticker, LEI or ISIN:
 
 ```bash
 ifrsflow excel AAPL                    # US ticker
 ifrsflow excel "Novo Nordisk"          # name; if several match, you get a list
-ifrsflow excel 549300A0JPRWG1KI7U06    # LEI (Nokia); works for every company
+ifrsflow excel 549300A0JPRWG1KI7U06    # LEI, the company's international ID (Nokia)
 ifrsflow excel DK0062498333            # ISIN (Novo Nordisk); not all are known
 ```
 
@@ -115,6 +119,8 @@ Add `--help` to any command for its options.
   debt, net debt and EV are blank.
 - **Net debt is debt minus cash for every company**, so that companies can be compared. Many
   publish a figure of their own; a separate row adjusts for pensions and deposits.
+- **Dividend yield is often blank** for European companies, KONE included, because many do
+  not tag their dividend per share.
 - **Banks and insurers** work only partly: they have no current assets, EBITDA and so on.
 - **Not every European company is available.** filings.xbrl.org lacks some countries and
   companies, such as SAP and Siemens. Some of those file with SEC, so try the US ticker.

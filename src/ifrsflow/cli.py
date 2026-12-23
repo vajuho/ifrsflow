@@ -8,6 +8,7 @@ import unicodedata
 from datetime import date
 from importlib.metadata import version
 from pathlib import Path
+from urllib.parse import urlparse
 
 import duckdb
 import requests
@@ -41,6 +42,13 @@ EXPECTED_ERRORS = (CompanyNotFoundError, LookupError, OSError, ConfigError, Sour
                    XlsxWriterException)
 
 
+def _message(exc: Exception) -> str:
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+        host = urlparse(exc.request.url).netloc if exc.request is not None else "the server"
+        return f"could not reach {host}; check your internet connection and try again"
+    return str(exc)
+
+
 def _queries(args) -> list[str]:
     queries = list(args.query)
     if args.file:
@@ -63,7 +71,7 @@ def cmd_fetch(args) -> int:
             _print_result(ingest(stored or find_company(q, args.offline), con,
                                  offline=args.offline), args.show_failures)
         except EXPECTED_ERRORS as exc:
-            print(f"error: {q}: {exc}", file=sys.stderr)
+            print(f"error: {q}: {_message(exc)}", file=sys.stderr)
             failed += 1
     return 1 if failed else 0
 
@@ -79,6 +87,9 @@ def _print_result(res: IngestResult, show_failures: int) -> None:
 
 
 def cmd_show(args) -> int:
+    if not Path(args.db).exists():
+        raise FileNotFoundError(f"no database at {args.db}; run this in the project folder, "
+                                "after `ifrsflow excel` or `ifrsflow fetch`")
     con = init_db(args.db)
     company = stored_company(con, args.query)
     if company is None:
@@ -87,8 +98,8 @@ def cmd_show(args) -> int:
     # argparse has parsed the date, so nothing else can end up in the SQL
     view = f"financials_as_of(DATE '{args.as_of}')" if args.as_of else "financials_latest"
     rows = con.execute(
-        f"SELECT statement, item, fiscal_year, value / 1e6, unit FROM {view} "
-        "WHERE company_id = ? AND statement IN ('income', 'balance', 'cashflow') AND item <> ? "
+        "SELECT statement, item, fiscal_year, value, split_part(unit, '/', 1) "
+        f"FROM {view} WHERE company_id = ? AND unit <> 'shares' AND item <> ? "
         "ORDER BY statement DESC, item, fiscal_year, period_end",
         [company.company_id, COMPANY_DEBT]).fetchall()
     if not rows:
@@ -99,10 +110,12 @@ def cmd_show(args) -> int:
     currency = max(rows, key=lambda r: r[2])[4]  # amounts in an earlier currency are left out
     rows = [r for r in rows if r[4] == currency]
     years = sorted({r[2] for r in rows})[-args.years:]
-    table: dict[tuple[str, str], dict[int, float]] = {}
+    table: dict[tuple[str, str], dict[int, str]] = {}
     for statement, item, fy, value, _ in rows:  # the latest period end of a year is last
-        table.setdefault((statement, item), {})[fy] = value
-    print(f"{company.name} ({company.company_id}), millions {currency}"
+        table.setdefault((statement, item), {})[fy] = (
+            f"{value:,.2f}" if statement == "pershare" else f"{round(value / 1e6) + 0:,}")
+    print(f"{company.name} ({company.company_id}), millions {currency} "
+          "(per share as is)"
           + (f", as filed by {args.as_of}" if args.as_of else ""))
     width = max(len(item) for _, item in table)
     current = None
@@ -113,7 +126,7 @@ def cmd_show(args) -> int:
             print(f"\n{statement:<{width}}" + "".join(f"{fy:>12}" for fy in years))
             current = statement
         print(f"{item:<{width}}" + "".join(
-            f"{values[fy]:>12,.0f}" if fy in values else f"{'-':>12}" for fy in years))
+            f"{values.get(fy, '-'):>12}" for fy in years))
     return 0
 
 
@@ -185,12 +198,13 @@ def _print_missing(missing: dict[str, str]) -> None:
 
 
 def cmd_prices(args) -> int:
+    key = api_key()  # before any download
     con = init_db(args.db)
     company = _get_company(con, args.query, args.offline)
     path = args.prices or _price_path(company)
     previous = previous_listing(read_price_rows(path)[0]) if path.exists() else None
     data = load_company(con, company.company_id, args.years)
-    eodhd = Eodhd(api_key(), counter=CallCounter(limit=daily_limit()))
+    eodhd = Eodhd(key, counter=CallCounter(limit=daily_limit()))
     symbol, currency = resolve_symbol(
         company, data.currency, eodhd, symbol=args.symbol, currency=args.currency,
         form=latest_form(con, company.company_id), previous=previous)
@@ -299,7 +313,7 @@ def main(argv: list[str] | None = None) -> None:
             raise
         sys.exit(f"error: {args.db} is open in another program; close it and try again")
     except EXPECTED_ERRORS as exc:
-        sys.exit(f"error: {exc}")
+        sys.exit(f"error: {_message(exc)}")
     except KeyboardInterrupt:
         sys.exit("stopped")
     sys.exit(code)

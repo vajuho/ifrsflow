@@ -110,7 +110,9 @@ others.
 A file saved by Excel with Finnish settings (semicolons, decimal commas, dates such as
 31.12.2025) works too.
 
-**From EODHD.** Get a free key at [eodhd.com](https://eodhd.com), add it to `.env` as
+### From EODHD
+
+Get a free key at [eodhd.com](https://eodhd.com), add it to `.env` as
 `EODHD_API_KEY`, and run `ifrsflow prices COMPANY`. The free plan has 20 calls a day and about
 one year of prices, so older years usually have to be typed in.
 
@@ -148,6 +150,9 @@ DuckDB file `data/processed/ifrsflow.duckdb`:
 | `financials_versions` | `financials` with the report's details; `is_comparative` marks prior-year figures |
 | `financials_latest` | The most recently reported value of each figure |
 | `financials_as_of(DATE '2024-01-01')` | The same, using only reports filed by that date |
+
+Only one program at a time can have it open. `ifrsflow --db other.duckdb show KONE` uses
+another file.
 
 Untouched downloads are kept in `data/raw/`. After a program update, `ifrsflow fetch
 --offline COMPANY` rebuilds a stored company from them.

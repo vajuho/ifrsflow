@@ -28,8 +28,8 @@ ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 _LEGAL_WORDS = {
     "inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "limited", "llc",
     "plc", "sa", "se", "ag", "kgaa", "nv", "bv", "ab", "aktiebolag", "aktiebolaget", "abp",
-    "asa", "as", "aktieselskab", "oyj", "oy", "spa", "sca", "sab", "publ", "the", "group",
-    "holding", "holdings", "de", "class", "a", "b",
+    "asa", "as", "aktieselskab", "oyj", "oy", "spa", "sca", "sab", "publ", "the", "de",
+    "class", "a", "b",  # not "holding" or "group": Novo Holdings is not Novo Nordisk
 }
 _DOTTED = re.compile(r"(?<=\b\w)[./](?=\w\b)")       # "A/S", "S.p.A." -> "AS", "SpA"
 _SPACED = re.compile(r"\b(a) (s)\b|\b(s) (a)\b|\b(n) (v)\b")  # SEC writes "NOVO NORDISK A S"
@@ -44,8 +44,9 @@ class AmbiguousCompanyError(CompanyNotFoundError):
     def __init__(self, query: str, candidates: list[str]) -> None:
         self.candidates = candidates
         listed = "\n  ".join(candidates[:15])
-        super().__init__(f"{query!r} is not the exact name of one company. Use the ticker or "
-                         f"LEI of the one you mean:\n  {listed}")
+        more = f"\n  and {len(candidates) - 15} more" if len(candidates) > 15 else ""
+        super().__init__(f"{query!r} is not the exact name of one company. Did you mean one of "
+                         f"these? Use its ticker or LEI:\n  {listed}{more}")
 
 
 class Directory(Protocol):
@@ -223,7 +224,8 @@ def _resolve_name(query: str, ticker_map: dict, directory: Directory) -> Company
     if len(exact) != 1:
         found = exact or similar
         if not found:
-            raise CompanyNotFoundError(f"No company found for {query!r}")
+            raise CompanyNotFoundError(f"No company found for {query!r}; check the spelling, or use "
+                                       "its LEI")
         raise AmbiguousCompanyError(query, [
             f"{c.name}: {c.ticker} (US filings)" if c.cik else f"{c.name}: {c.lei} (European filings)"
             for c in found.values()])
