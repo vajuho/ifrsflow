@@ -5,6 +5,7 @@ from ifrsflow.resolver import (
     CompanyNotFoundError,
     normalize_name,
     resolve,
+    search_word,
 )
 
 TICKER_MAP = {
@@ -36,7 +37,7 @@ class FakeDirectory:
         return ISINS.get(isin, [])
 
     def search_esef_entities(self, name):
-        return [e for e in ESEF_ENTITIES if name.lower() in e["name"].lower()]
+        return [e for e in ESEF_ENTITIES if search_word(name) in e["name"].lower()]
 
 
 def _resolve(q):
@@ -95,6 +96,23 @@ def test_exact_name_beats_partial_matches():
     assert len(exc.value.candidates) == 2
 
 
-def test_normalize_name():
-    assert normalize_name("Apple Inc.") == normalize_name("APPLE INC")
-    assert normalize_name("Nokia Oyj") == "nokia"
+def test_names_that_only_contain_the_query_are_suggested():
+    # "KONE" used to match NewtekOne, Inc.
+    tickers = {"NEWT": {"cik": "0001587987", "name": "NewtekOne, Inc."},
+               "MSI": {"cik": "0000068505", "name": "Motorola Solutions, Inc."}}
+    assert resolve("KONE Corporation", tickers, FakeDirectory()).name == "KONE Oyj"
+    with pytest.raises(AmbiguousCompanyError, match="Motorola Solutions, Inc.: MSI"):
+        resolve("Motorola", tickers, FakeDirectory())
+    with pytest.raises(CompanyNotFoundError, match="No company found"):
+        resolve("Newtek", tickers, FakeDirectory())
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("Apple Inc.", "apple"), ("Nokia Oyj", "nokia"), ("Novo Nordisk A/S", "novo nordisk"),
+    ("NOVO NORDISK A S", "novo nordisk"), ("Enel S.p.A.", "enel"), ("Aktiebolaget Volvo", "volvo"),
+    ("Ørsted A/S", "orsted"), ("Société Générale S.A.", "societe generale"),
+    ("Telefonaktiebolaget LM Ericsson (publ)", "telefonaktiebolaget lm ericsson"),
+    ("The Company", "the company"), ("Novo Holdings A/S", "novo holdings"), ("ΟΤΕ", "οτε"),
+])
+def test_normalize_name(name, expected):
+    assert normalize_name(name) == expected

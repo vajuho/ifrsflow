@@ -7,10 +7,9 @@ from statistics import median
 SCALE_FACTOR = 100  # a 100x jump in total assets is a units error, not growth
 
 
-def check_balance_sheet(assets: float, liabilities: float, equity: float,
-                        rel_tol: float = 0.005) -> bool:
-    """Accounting identity A = L + E, within a relative tolerance."""
-    return _close(assets, liabilities + equity, rel_tol)
+def implausible_dividend(dps: float | None, eps: float | None) -> bool:
+    """A dividend per share tagged in the wrong unit: Inditex's 1.75 as 1,750,000."""
+    return bool(dps and eps) and dps > 100 and dps > SCALE_FACTOR * abs(eps)
 
 
 def _close(expected: float, actual: float, rel_tol: float = 0.005) -> bool:
@@ -33,6 +32,8 @@ def run_checks(rows: list[dict]) -> list[dict]:
     * gross_profit: revenue - cost of revenue = gross profit, when all three exist.
     * scale: the current year's total assets are within 100x of the company's
       median, which catches filings tagged in the wrong units (e.g. millions as units).
+    * dividend_scale: dividend per share is not over 100x EPS (tagged in the wrong unit).
+    * capex_sign: capital expenditure is an outflow, tagged as a positive amount.
     * has_total_assets / has_revenue: the filing's own (current) year reports
       total assets and revenue. Comparative periods are not required to be complete.
     """
@@ -74,6 +75,16 @@ def run_checks(rows: list[dict]) -> list[dict]:
             ok = 1 / SCALE_FACTOR <= ratio <= SCALE_FACTOR
             out.append(_result(key, "scale", "pass" if ok else "fail",
                                None if ok else f"total_assets is {ratio:.3g}x the company median"))
+
+        if is_current and v.get("dividends_per_share"):
+            dps, eps = v["dividends_per_share"], v.get("eps_diluted") or v.get("eps_basic")
+            bad = implausible_dividend(dps, eps)
+            out.append(_result(key, "dividend_scale", "fail" if bad else "pass",
+                               f"dividend per share {dps:,.2f}, EPS {eps:,.2f}" if bad else None))
+        if is_current and "capex" in v:
+            bad = v["capex"] < 0
+            out.append(_result(key, "capex_sign", "fail" if bad else "pass",
+                               f"capex={v['capex']:,.0f}" if bad else None))
 
         if is_current:
             has_assets = "total_assets" in v

@@ -1,25 +1,34 @@
 """resolve -> pick source -> fetch raw -> normalize -> store -> validate"""
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import duckdb
 
+from ifrsflow.http import ConfigError
 from ifrsflow.models import Company
 from ifrsflow.normalize import detect_standard, normalize
 from ifrsflow.resolver import (
     DEFAULT_TICKER_FILE,
+    AmbiguousCompanyError,
+    CompanyNotFoundError,
     Directory,
+    NoDirectory,
     download_ticker_file,
+    is_identifier,
     load_ticker_map,
+    normalize_name,
     resolve,
 )
 from ifrsflow.sources import pick_source
 from ifrsflow.sources.base import Source
 from ifrsflow.storage import upsert_company, upsert_rows, upsert_validation
 from ifrsflow.validate import run_checks
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -32,23 +41,57 @@ class IngestResult:
     failures: list[dict] = field(default_factory=list)
 
 
-def ensure_ticker_map(path: Path = DEFAULT_TICKER_FILE, offline: bool = False) -> dict:
-    if not Path(path).exists():
+def stored_company(con: duckdb.DuckDBPyConnection, query: str) -> Company | None:
+    """The one company with stored figures that the query means: by ticker, LEI, ISIN, CIK
+    or name."""
+    companies = [Company(*row) for row in con.execute(
+        "SELECT * FROM companies WHERE company_id IN (SELECT company_id FROM filings)").fetchall()]
+    key = query.strip().upper()
+    hits = [c for c in companies
+            if key in (c.ticker, c.lei, c.isin, c.cik, c.company_id.upper())]
+    if not hits:
+        hits = [c for c in companies if normalize_name(c.name) == normalize_name(query)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def find_company(query: str, offline: bool = False, ticker_path: Path = DEFAULT_TICKER_FILE,
+                 directory: Directory | None = None) -> Company:
+    """Look the company up. SEC's ticker list needs SEC_USER_AGENT; without it, only
+    European companies can be found."""
+    if offline:
+        directory = NoDirectory()
+    ticker_map: dict = {}
+    problem = None
+    if Path(ticker_path).exists():
+        ticker_map = load_ticker_map(ticker_path)
+    elif not offline:
+        try:
+            ticker_map = load_ticker_map(download_ticker_file(ticker_path))
+        except ConfigError as exc:
+            problem = exc
+    try:
+        company = resolve(query, ticker_map, directory)
+    except CompanyNotFoundError as exc:
         if offline:
-            raise FileNotFoundError(f"{path} missing; run `ifrsflow update-tickers`")
-        download_ticker_file(path)
-    return load_ticker_map(path)
+            raise CompanyNotFoundError(f"{exc} (offline: only stored companies and SEC's "
+                                       "ticker list were searched)") from None
+        if problem and not isinstance(exc, AmbiguousCompanyError) and not is_identifier(query):
+            raise CompanyNotFoundError(
+                f"{query!r} was not found among European companies (check the spelling), and US "
+                f"companies could not be searched: {problem}") from None
+        raise
+    if problem:
+        log.warning("US companies were not searched: SEC_USER_AGENT is missing from .env")
+    return company
 
 
-def ingest(query: str, con: duckdb.DuckDBPyConnection, *, offline: bool = False,
-           ticker_map: dict | None = None, directory: Directory | None = None,
+def ingest(company: Company, con: duckdb.DuckDBPyConnection, *, offline: bool = False,
            sources: list[Source] | None = None) -> IngestResult:
-    if ticker_map is None:
-        ticker_map = ensure_ticker_map(offline=offline)
-    company = resolve(query, ticker_map, directory)
     source = pick_source(company, sources)
-    raw = source.fetch(company, offline=offline)
-    rows = normalize(raw)
+    rows = normalize(source.fetch(company, offline=offline))
+    if not rows:
+        raise LookupError(f"{company.name} ({company.company_id}) has no annual-report figures "
+                          f"in {source.name.upper()}")
     company = replace(company, accounting_standard=detect_standard(rows))
 
     upsert_company(con, company)

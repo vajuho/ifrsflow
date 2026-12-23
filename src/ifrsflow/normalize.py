@@ -1,6 +1,6 @@
 """Turn raw source payloads into canonical annual rows.
 
-The rules are listed in the README under "Normalization rules". In short: only
+The rules are explained in docs/methodology.md. In short: only
 annual reports, flows covering 350-380 days (52/53-week years in, quarters
 bundled into 10-Ks out), balances only at year-ends of the same filing, and
 every filing keeps its own figures, so restatements exist once per filing.
@@ -11,12 +11,17 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
-from ifrsflow.models import RawFiling
-from ifrsflow.sources.esef import filed_date as esef_filed_date
-from ifrsflow.sources.esef import select_filings
+from ifrsflow.models import RawFiling, SourceDataError
+from ifrsflow.sources.esef import (
+    MAX_ANNUAL_DAYS,
+    MIN_ANNUAL_DAYS,
+    annual_reports,
+    filed_date,
+    oim_date,
+)
 
 # item -> (statement, tags in priority order)
 ITEMS: dict[str, tuple[str, list[str]]] = {
@@ -86,6 +91,10 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "us-gaap:StockholdersEquity",
         "ifrs-full:EquityAttributableToOwnersOfParent",
     ]),
+    "noncontrolling_interests": ("balance", [
+        "us-gaap:MinorityInterest",
+        "ifrs-full:NoncontrollingInterests",
+    ]),
     # mezzanine equity, reported between liabilities and equity
     "temporary_equity": ("balance", [
         "us-gaap:TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
@@ -104,7 +113,7 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "ifrs-full:DepreciationAndAmortisationExpense",
         "ifrs-full:DepreciationAmortisationAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
         "ifrs-full:AdjustmentsForDepreciationAndAmortisationExpense",
-        # depreciation only, no amortisation (e.g. Nokia); visible in source_tag
+        # named "depreciation", but Nokia uses it for depreciation and amortisation
         "ifrs-full:AdjustmentsForDepreciationExpense",
         # includes impairment losses (e.g. Novo Nordisk); visible in source_tag
         "ifrs-full:AdjustmentsForDepreciationAndAmortisationExpenseAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
@@ -113,44 +122,121 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "us-gaap:InterestExpense",
         "us-gaap:InterestExpenseNonoperating",
         "us-gaap:InterestExpenseDebt",
-        "ifrs-full:FinanceCosts",
         "ifrs-full:InterestExpense",
+        # all finance costs, which can include exchange and hedging losses
+        "ifrs-full:FinanceCosts",
     ]),
-    "inventories": ("balance", ["us-gaap:InventoryNet", "ifrs-full:Inventories"]),
-    # Interest-bearing debt is summed from these components in the workbook.
-    # "NoncurrentBorrowings"/"CurrentBorrowings" are kept for filers with custom
-    # taxonomies; the ifrs-full names follow them.
+    "inventories": ("balance", [
+        "us-gaap:InventoryNet",
+        "ifrs-full:Inventories",
+        "ifrs-full:InventoriesTotal",
+        "ifrs-full:Merchandise",  # H&M
+    ]),
+    # Debt. debt.py decides which of these count and whether they are the whole debt.
     "debt_noncurrent": ("balance", [
         "us-gaap:LongTermDebtNoncurrent",
         "us-gaap:LongTermDebtAndCapitalLeaseObligations",  # includes finance leases (KO)
-        "ifrs-full:NoncurrentBorrowings",
         "ifrs-full:NoncurrentPortionOfNoncurrentBorrowings",
         "ifrs-full:LongtermBorrowings",
+        "ifrs-full:NoncurrentBorrowings",
     ]),
-    "debt_current": ("balance", [
+    "debt_current": ("balance", [  # the current portion of long-term borrowings only
         "us-gaap:LongTermDebtCurrent",
         "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
-        "ifrs-full:CurrentBorrowings",
-        "ifrs-full:CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
         "ifrs-full:CurrentPortionOfLongtermBorrowings",
+    ]),
+    "debt_current_total": ("balance", [
+        "us-gaap:DebtCurrent",
+        "ifrs-full:CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
+        "ifrs-full:CurrentBorrowings",
     ]),
     "debt_total": ("balance", [
         "us-gaap:LongTermDebt",
         "us-gaap:LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
-    ]),  # used only without the split above
+        "ifrs-full:Borrowings",
+    ]),
     "commercial_paper": ("balance", ["us-gaap:CommercialPaper"]),
+    "other_short_term_borrowings": ("balance", ["us-gaap:OtherShortTermBorrowings"]),
     "short_term_borrowings": ("balance", [
         "us-gaap:ShortTermBorrowings",
         "ifrs-full:ShorttermBorrowings",
     ]),
+    # borrowings by kind (H&M tags loans, OMV bonds and other borrowings, Volvo bonds)
+    "loans_noncurrent": ("balance", [
+        "ifrs-full:NoncurrentPortionOfNoncurrentLoansReceived",
+        "ifrs-full:NoncurrentPortionOfNoncurrentSecuredBankLoansReceived",
+        "ifrs-full:NoncurrentPortionOfNoncurrentUnsecuredBankLoansReceived",
+    ]),
+    "loans_current": ("balance", [
+        "ifrs-full:CurrentLoansReceivedAndCurrentPortionOfNoncurrentLoansReceived",
+        "ifrs-full:CurrentSecuredBankLoansReceivedAndCurrentPortionOfNoncurrentSecuredBankLoansReceived",
+        "ifrs-full:CurrentUnsecuredBankLoansReceivedAndCurrentPortionOfNoncurrentUnsecuredBankLoansReceived",
+    ]),
+    "bonds_noncurrent": ("balance", [
+        "ifrs-full:NoncurrentPortionOfNoncurrentBondsIssued",
+        "ifrs-full:NoncurrentPortionOfNoncurrentNotesAndDebenturesIssued",
+        "ifrs-full:NoncurrentDebtInstrumentsIssued",
+    ]),
+    "bonds_current": ("balance", [
+        "ifrs-full:CurrentBondsIssuedAndCurrentPortionOfNoncurrentBondsIssued",
+        "ifrs-full:CurrentNotesAndDebenturesIssuedAndCurrentPortionOfNoncurrentNotesAndDebenturesIssued",
+        "ifrs-full:CurrentDebtInstrumentsIssued",
+    ]),
+    "other_borrowings_noncurrent": ("balance", [
+        "ifrs-full:NoncurrentPortionOfOtherNoncurrentBorrowings",
+    ]),
+    "other_borrowings_current": ("balance", [
+        "ifrs-full:OtherCurrentBorrowingsAndCurrentPortionOfOtherNoncurrentBorrowings",
+    ]),
     "lease_noncurrent": ("balance", ["ifrs-full:NoncurrentLeaseLiabilities"]),
     "lease_current": ("balance", ["ifrs-full:CurrentLeaseLiabilities"]),
+    "lease_total": ("balance", ["ifrs-full:LeaseLiabilities"]),
+    "finance_lease_noncurrent": ("balance", ["us-gaap:FinanceLeaseLiabilityNoncurrent"]),
+    "finance_lease_current": ("balance", ["us-gaap:FinanceLeaseLiabilityCurrent"]),
+    # Some filers (KONE, Kemira) tag their loans only as financial liabilities.
+    "fin_liab_noncurrent": ("balance", [
+        "ifrs-full:NoncurrentFinancialLiabilities",
+        "ifrs-full:NoncurrentFinancialLiabilitiesAtAmortisedCost",
+    ]),
+    "fin_liab_current": ("balance", [
+        "ifrs-full:CurrentFinancialLiabilities",
+        "ifrs-full:CurrentFinancialLiabilitiesAtAmortisedCost",
+    ]),
+    "other_fin_liab_noncurrent": ("balance", ["ifrs-full:OtherNoncurrentFinancialLiabilities"]),
+    "other_fin_liab_current": ("balance", ["ifrs-full:OtherCurrentFinancialLiabilities"]),
+    # Net debt items, the way IFRS filers such as KONE net them in their own figures.
+    # Only ifrs-full tags: US filers' own "net cash" figures differ too much to follow
+    # (Apple counts long-term marketable securities), so their net debt is unchanged.
+    # Current deposits, loan receivables and investments, subtracted from net debt.
+    # KONE tags its "Deposits and loan receivables" line as other current financial
+    # assets, Equinor its "current financial investments" as current financial assets
+    # (derivatives and receivables on their own lines); those broader tags come last
+    # (visible in source_tag).
+    "deposits": ("balance", [
+        "ifrs-full:ShorttermDepositsNotClassifiedAsCashEquivalents",
+        "ifrs-full:CurrentInvestments",
+        "ifrs-full:CurrentFinancialAssetsAtFairValueThroughProfitOrLoss",  # Novo Nordisk
+        "ifrs-full:OtherCurrentFinancialAssets",
+        "ifrs-full:CurrentFinancialAssets",
+    ]),
+    # see COMPANY_DEBT below: filled from borrowing tags that no item uses
+    "debt_other_tags": ("balance", []),
+    # Defined-benefit pension liabilities and assets; net debt adds the net deficit.
+    "pension_liability": ("balance", [
+        "ifrs-full:NoncurrentRecognisedLiabilitiesDefinedBenefitPlan",
+        "ifrs-full:RecognisedLiabilitiesDefinedBenefitPlan",
+    ]),
+    "pension_asset": ("balance", [
+        "ifrs-full:RecognisedAssetsDefinedBenefitPlan",
+        "ifrs-full:NoncurrentRecognisedAssetsDefinedBenefitPlan",
+    ]),
     "operating_cash_flow": ("cashflow", [
         "us-gaap:NetCashProvidedByUsedInOperatingActivities",
         "ifrs-full:CashFlowsFromUsedInOperatingActivities",
     ]),
     "capex": ("cashflow", [
         "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment",
+        "us-gaap:PaymentsToAcquireProductiveAssets",
         "ifrs-full:PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
         # includes intangibles and other non-current assets (e.g. Nokia)
         "ifrs-full:PurchaseOfPropertyPlantAndEquipmentIntangibleAssetsOtherThanGoodwillInvestmentPropertyAndOtherNoncurrentAssets",
@@ -158,7 +244,9 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
     "dividends_paid": ("cashflow", [
         "us-gaap:PaymentsOfDividends",
         "us-gaap:PaymentsOfDividendsCommonStock",
+        "us-gaap:PaymentsOfOrdinaryDividends",
         "ifrs-full:DividendsPaidClassifiedAsFinancingActivities",
+        "ifrs-full:DividendsPaidToEquityHoldersOfParentClassifiedAsFinancingActivities",
     ]),
     "share_buybacks": ("cashflow", [
         "us-gaap:PaymentsForRepurchaseOfCommonStock",
@@ -166,8 +254,13 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
     ]),
     "eps_diluted": ("pershare", [
         "us-gaap:EarningsPerShareDiluted",
+        "us-gaap:EarningsPerShareBasicAndDiluted",
         "ifrs-full:DilutedEarningsPerShare",
         "ifrs-full:DilutedEarningsLossPerShare",  # the actual ifrs-full name
+    ]),
+    "eps_basic": ("pershare", [
+        "us-gaap:EarningsPerShareBasic",
+        "ifrs-full:BasicEarningsLossPerShare",
     ]),
     "dividends_per_share": ("pershare", [
         "us-gaap:CommonStockDividendsPerShareDeclared",
@@ -178,7 +271,9 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
     ]),
     "shares_diluted_avg": ("pershare", [
         "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding",
+        "us-gaap:WeightedAverageNumberOfShareOutstandingBasicAndDiluted",
         "ifrs-full:AdjustedWeightedAverageShares",
+        "ifrs-full:WeightedAverageShares",  # basic
     ]),
     # Cover-page count after the year-end; stored at the filing's period end,
     # with the "as of" date appended to source_tag.
@@ -188,8 +283,72 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
     ]),
 }
 
+# Debt tagged with something no item uses, usually a company's own extension concept
+# (Neste's "NES:NonCurrentPortionOfNonCurrentBondsIssued...", Airbus's
+# "airbus:LongtermFinancingLiabilities"). It is never counted, but debt.py needs to know
+# that it exists. The largest such amount is stored; the tag is in source_tag.
+COMPANY_DEBT = "debt_other_tags"
+STANDARD_PREFIXES = ("ifrs-full:", "us-gaap:", "dei:", "srt:")
+_DEBT_WORDS = re.compile(r"Borrowing|Loan|Debt|BondsIssued|LeaseLiabilit|InterestBearingLiabilit|"
+                         r"InterestBearingCurrentLiabilit|(?:Longterm|LongTerm|Shortterm|ShortTerm|"
+                         r"Current|Noncurrent)Financing")
+_NOT_DEBT = re.compile(
+    r"Receivable|Asset|Increase|Decrease|Change|Proceeds|Repayment|Payment|Expense|Income|Cost|"
+    r"Interest(?!Bearing)|NonInterestBearing|NetDebt|Revaluation|Discount|Unamorti[sz]ed|Undrawn|"
+    r"Held|LoansAndAdvances|DebtSecurities(?!.*(?:Issued|Borrowing))")
+
+
+def is_company_specific(tag: str) -> bool:
+    return ":" in tag and not tag.startswith(STANDARD_PREFIXES)
+
+
+# For SEC filings, which tag the notes too, only the tags that can be balance sheet lines
+# are looked at: most debt tags in the notes are fair values, limits or single loans.
+US_DEBT_LINES = {f"us-gaap:{tag}" for tag in (
+    "SeniorLongTermNotes", "SeniorNotes", "SeniorNotesCurrent", "SecuredDebt",
+    "SecuredLongTermDebt", "SecuredDebtCurrent", "UnsecuredDebt", "UnsecuredLongTermDebt",
+    "UnsecuredDebtCurrent", "ConvertibleDebt", "ConvertibleDebtNoncurrent",
+    "ConvertibleDebtCurrent", "ConvertibleNotesPayable", "ConvertibleNotesPayableCurrent",
+    "ConvertibleLongTermNotesPayable", "SubordinatedDebt", "SubordinatedLongTermDebt",
+    "JuniorSubordinatedNotes", "NotesPayable", "NotesPayableCurrent", "LongTermNotesPayable",
+    "LongTermNotesAndLoans", "NotesAndLoansPayable", "NotesAndLoansPayableCurrent",
+    "LoansPayable", "LoansPayableCurrent", "LongTermLoansPayable", "LongTermLoansFromBank",
+    "LongTermLineOfCredit", "LinesOfCreditCurrent", "LineOfCredit", "OtherLongTermDebt",
+    "OtherLongTermDebtNoncurrent", "OtherLongTermDebtCurrent", "ShortTermBankLoansAndNotesPayable",
+    "OtherLoansPayable", "OtherLoansPayableLongTerm", "DebtLongtermAndShorttermCombinedAmount",
+)}
+
+
+def is_other_debt_tag(tag: str) -> bool:
+    """A borrowing-type tag that no item uses."""
+    if ":" not in tag or tag.startswith("dei:") or TAG_TO_ITEMS.get(tag):
+        return False
+    if tag.startswith("us-gaap:"):
+        return tag in US_DEBT_LINES
+    local = tag.split(":", 1)[1]
+    return bool(_DEBT_WORDS.search(local)) and not _NOT_DEBT.search(local)
+
+
+def _items_for(tag: str) -> list[tuple[str, int]]:
+    items = TAG_TO_ITEMS.get(tag)
+    if items:
+        return items
+    return [(COMPANY_DEBT, 0)] if is_other_debt_tag(tag) else []
+
+
+# (item, tag) pairs where the tag measures something else than the item and is used only
+# for want of the item's own tag. A later filing that shows a period only under one of
+# these must not replace the figure an earlier filing reported properly: Apple's 10-Ks
+# show older year-end cash only including restricted cash, and Coca-Cola's show older
+# equity only without non-controlling interests.
+SUBSTITUTE_TAGS = (
+    ("cash", "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"),
+    ("total_equity", "us-gaap:StockholdersEquity"),
+)
+
 # Unit kind per item; everything else is an amount of money.
-UNIT_KINDS = {"eps_diluted": "per_share", "dividends_per_share": "per_share",
+UNIT_KINDS = {"eps_diluted": "per_share", "eps_basic": "per_share",
+              "dividends_per_share": "per_share",
               "shares_diluted_avg": "shares", "shares_outstanding": "shares"}
 FLOW_STATEMENTS = {"income", "cashflow", "pershare"}
 
@@ -199,9 +358,9 @@ for _item, (_stmt, _tags) in ITEMS.items():
     for _prio, _tag in enumerate(_tags):
         TAG_TO_ITEMS[_tag].append((_item, _prio))
 
-EDGAR_ANNUAL_FORMS = {"10-K", "10-K/A", "10-KT", "10-KT/A", "20-F", "20-F/A", "40-F", "40-F/A"}
+# 10-KT (a transition report when the fiscal year changes) covers less than a year
+EDGAR_ANNUAL_FORMS = {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"}
 EDGAR_TAXONOMIES = ("us-gaap", "ifrs-full", "dei")
-MIN_ANNUAL_DAYS, MAX_ANNUAL_DAYS = 350, 380
 
 
 def unit_kind(unit: str) -> str | None:
@@ -243,7 +402,7 @@ def edgar_facts(payload: dict) -> list[Fact]:
     for taxonomy in EDGAR_TAXONOMIES:
         for tag, body in payload.get("facts", {}).get(taxonomy, {}).items():
             qtag = f"{taxonomy}:{tag}"
-            if qtag not in TAG_TO_ITEMS:
+            if not _items_for(qtag):
                 continue
             for unit, entries in body.get("units", {}).items():
                 if unit_kind(unit) is None:
@@ -252,7 +411,8 @@ def edgar_facts(payload: dict) -> list[Fact]:
                     if e.get("form") not in EDGAR_ANNUAL_FORMS or e.get("val") is None:
                         continue
                     out.append(Fact(
-                        filing_id=f"edgar:{e['accn']}",
+                        # a parent and its subsidiary can file one report together
+                        filing_id=f"edgar:{payload['cik']}:{e['accn']}",
                         form=e["form"],
                         filed_date=date.fromisoformat(e["filed"]),
                         tag=qtag,
@@ -262,16 +422,6 @@ def edgar_facts(payload: dict) -> list[Fact]:
                         unit=unit,
                     ))
     return out
-
-
-def _oim_date(stamp: str, is_end: bool) -> date:
-    """Parse an xBRL-JSON date. Ends and instants at midnight are exclusive:
-    2025-01-01T00:00:00 means the close of 2024-12-31."""
-    day, _, clock = stamp.partition("T")
-    d = date.fromisoformat(day)
-    if is_end and clock.startswith("00:00"):
-        return d - timedelta(days=1)
-    return d
 
 
 _CORE_DIMENSIONS = {"concept", "entity", "period", "unit", "language"}
@@ -287,28 +437,16 @@ def xbrl_json_facts(payload: dict, filing_id: str, filed: date,
             continue
         tag, value = dims.get("concept"), fact.get("value")
         unit = _oim_unit(dims.get("unit", ""))
-        if tag not in TAG_TO_ITEMS or unit_kind(unit) is None or value is None:
+        if not _items_for(tag or "") or unit_kind(unit) is None or value is None:
             continue
         period = dims["period"]
         if "/" in period:
             s, e = period.split("/")
-            start, end = _oim_date(s, is_end=False), _oim_date(e, is_end=True)
+            start, end = oim_date(s, is_end=False), oim_date(e, is_end=True)
         else:
-            start, end = None, _oim_date(period, is_end=True)
+            start, end = None, oim_date(period, is_end=True)
         out.append(Fact(filing_id, form, filed, tag, start, end, float(value), unit))
     return out
-
-
-def is_annual_report(payload: dict) -> bool:
-    """filings.xbrl.org lists interim reports alongside annual ones, with nothing
-    in the metadata to tell them apart, so look for a full-year period."""
-    for fact in payload.get("facts", {}).values():
-        start, sep, end = fact.get("dimensions", {}).get("period", "").partition("/")
-        if sep:
-            days = (_oim_date(end, is_end=True) - _oim_date(start, is_end=False)).days
-            if MIN_ANNUAL_DAYS <= days <= MAX_ANNUAL_DAYS:
-                return True
-    return False
 
 
 def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
@@ -339,7 +477,7 @@ def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
         # main currency, then (cover page) the latest date, then the first fact.
         best: dict[tuple[date, str], tuple[tuple, Fact]] = {}
         for f in kept + cover:
-            for item, prio in TAG_TO_ITEMS[f.tag]:
+            for item, prio in _items_for(f.tag):
                 statement = ITEMS[item][0]
                 # guards against a tag listed under the wrong statement or unit
                 if unit_kind(f.unit) != UNIT_KINDS.get(item, "money"):
@@ -352,6 +490,10 @@ def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
                         continue
                     key = (f.end, item)
                     rank = (prio, f.unit.split("/")[0] != currency, 0)
+                    if item == COMPANY_DEBT:
+                        rank = (prio, False, -abs(f.value))
+                    elif item == "total_equity" and f.value == 0:
+                        rank = (len(ITEMS[item][1]), False, 0)  # an empty total (KO 2007)
                 if key not in best or rank < best[key][0]:
                     best[key] = (rank, f)
 
@@ -375,7 +517,7 @@ def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
 
 
 def _is_cover(tag: str) -> bool:
-    return any(ITEMS[item][0] == "cover" for item, _ in TAG_TO_ITEMS[tag])
+    return any(ITEMS[item][0] == "cover" for item, _ in _items_for(tag))
 
 
 def normalize_edgar(payload: dict, company_id: str) -> list[dict]:
@@ -384,22 +526,19 @@ def normalize_edgar(payload: dict, company_id: str) -> list[dict]:
 
 def normalize_esef(index: dict, folder: Path, company_id: str) -> list[dict]:
     facts: list[Fact] = []
-    for f in select_filings(index["filings"]):
-        a = f["attributes"]
-        path = folder / f"{a['fxo_id']}.json"
-        if not path.exists():
-            continue
-        payload = json.loads(path.read_text())
-        if not is_annual_report(payload):
-            continue
-        facts += xbrl_json_facts(payload, f"esef:{a['fxo_id']}",
-                                 date.fromisoformat(esef_filed_date(a)))
+    for year_end, attrs, payload in annual_reports(index, folder):
+        found = xbrl_json_facts(payload, f"esef:{attrs['fxo_id']}",
+                                date.fromisoformat(filed_date(attrs)))
+        facts += [f for f in found if f.end <= year_end]  # a later date is a mistake
     return annual_rows(facts, company_id, "esef")
 
 
 def normalize(raw: RawFiling) -> list[dict]:
     path = Path(raw.path)
-    payload = json.loads(path.read_text())
+    try:
+        payload = json.loads(path.read_bytes())
+    except ValueError:
+        raise SourceDataError(f"{path} is damaged; run fetch again without --offline") from None
     if raw.source == "edgar":
         return normalize_edgar(payload, raw.company_id)
     if raw.source == "esef":

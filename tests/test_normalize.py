@@ -1,15 +1,16 @@
 import json
 from datetime import date
 
+import pytest
+
 from ifrsflow.models import RawFiling
 from ifrsflow.normalize import (
-    _oim_date,
     annual_rows,
     detect_standard,
     fiscal_year,
-    is_annual_report,
     normalize,
     normalize_edgar,
+    oim_date,
     xbrl_json_facts,
 )
 
@@ -36,8 +37,8 @@ def test_edgar_restatement_kept_as_separate_versions(edgar_payload):
     rows = normalize_edgar(edgar_payload, "cik:1")
     versions = _by(rows, item="revenue", period_end=date(2023, 12, 31))
     assert {(r["filing_id"], r["value"], r["filed_date"]) for r in versions} == {
-        ("edgar:0000000001-24-000001", 1000, date(2024, 2, 15)),
-        ("edgar:0000000001-25-000001", 1050, date(2025, 2, 14)),
+        ("edgar:1:0000000001-24-000001", 1000, date(2024, 2, 15)),
+        ("edgar:1:0000000001-25-000001", 1050, date(2025, 2, 14)),
     }
 
 
@@ -58,7 +59,7 @@ def test_one_tag_feeds_several_items(edgar_payload):
 
 def test_filing_period_end_and_fiscal_year(edgar_payload):
     rows = normalize_edgar(edgar_payload, "cik:1")
-    r = _by(rows, filing_id="edgar:0000000001-25-000001")[0]
+    r = _by(rows, filing_id="edgar:1:0000000001-25-000001")[0]
     assert r["filing_period_end"] == date(2024, 12, 31)
     assert fiscal_year(date(2025, 1, 3)) == 2024   # 53-week year
     assert fiscal_year(date(2025, 1, 31)) == 2025  # January fiscal year-end
@@ -66,10 +67,10 @@ def test_filing_period_end_and_fiscal_year(edgar_payload):
 
 
 def test_oim_dates():
-    assert _oim_date("2025-01-01T00:00:00", is_end=True) == date(2024, 12, 31)
-    assert _oim_date("2024-01-01T00:00:00", is_end=False) == date(2024, 1, 1)
-    assert _oim_date("2024-12-31", is_end=True) == date(2024, 12, 31)
-    assert _oim_date("2024-12-31T24:00:00", is_end=True) == date(2024, 12, 31)
+    assert oim_date("2025-01-01T00:00:00", is_end=True) == date(2024, 12, 31)
+    assert oim_date("2024-01-01T00:00:00", is_end=False) == date(2024, 1, 1)
+    assert oim_date("2024-12-31", is_end=True) == date(2024, 12, 31)
+    assert oim_date("2024-12-31T24:00:00", is_end=True) == date(2024, 12, 31)
 
 
 def test_xbrl_json(xbrl_json_payload):
@@ -92,15 +93,30 @@ def test_normalize_esef_from_raw_files(tmp_path, xbrl_json_payload):
              "published": "2025-03-01 08:00:00", "json_url": "/x.json", "error_count": 0}
     (folder / "index.json").write_text(json.dumps({"filings": [{"attributes": attrs}]}))
     (folder / "LEI-2024-12-31-ESEF-FI-0.json").write_text(json.dumps(xbrl_json_payload))
-    raw = RawFiling("lei:LEI", "esef", None, str(folder / "index.json"))
+    raw = RawFiling("lei:LEI", "esef", str(folder / "index.json"))
     rows = normalize(raw)
     assert rows and all(r["filed_date"] == date(2025, 3, 1) for r in rows)
     assert rows[0]["filing_id"] == "esef:LEI-2024-12-31-ESEF-FI-0"
 
 
-def test_interim_report_is_not_annual(xbrl_json_payload):
-    assert is_annual_report(xbrl_json_payload)
-    h1 = {"facts": {"f1": {"value": "900.0", "dimensions": {
-        "concept": "ifrs-full:Revenue", "entity": "scheme:LEI", "unit": "iso4217:EUR",
-        "period": "2024-01-01T00:00:00/2024-07-01T00:00:00"}}}}
-    assert not is_annual_report(h1)
+@pytest.mark.parametrize("tag,is_debt", [
+    ("NES:CurrentPortionOfNonCurrentBondsIssuedShortTermBorrowingsAndCurrentLeaseLiabilities",
+     True),  # Neste 2024
+    ("kone:SharesAndOtherNonCurrentAssets", False),
+    ("kone:ChangeInDepositsAndLoanReceivablesNet", False),
+    ("abc:LoansReceivable", False),
+    ("abc:InterestExpenseOnBorrowings", False),
+    ("ifrs-full:NoncurrentBorrowings", False),  # has its own item
+    ("ifrs-full:NoncurrentPortionOfNoncurrentBondsIssued", False),
+    ("ifrs-full:BondsIssued", True),  # SKF 2025: not split into current and non-current
+    ("airbus:LongtermFinancingLiabilities", True),
+    ("voltalia:LongtermFinancing", True),
+    ("tele2:InterestBearingCurrentLiabilities", True),
+    ("tele2:NonInterestBearingLiabilitiesNonCurrent", False),
+    ("KONE:InterestBearingNetDebtAtEndOfPeriod", False),
+    ("eric:RevaluationOfBorrowings", False),
+    ("HypoV:OfWhichDebtSecuritiesAtFairValueOption", False),  # a bank's assets
+])
+def test_other_debt_tags(tag, is_debt):
+    from ifrsflow.normalize import is_other_debt_tag
+    assert is_other_debt_tag(tag) is is_debt

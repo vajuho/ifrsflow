@@ -1,8 +1,9 @@
 __pycache__/
 *.pyc
-.venv/
+.venv
 .env
 *.egg-info/
+build/
 .pytest_cache/
 .ruff_cache/
 data/raw/*
@@ -11,5 +12,10 @@ data/processed/*
 !data/processed/.gitkeep
 *.duckdb
 .ipynb_checkpoints/
-.idea
+.idea/
+.vscode/
+.DS_Store
 exports/
+prices/
+# EODHD data may not be redistributed (personal use only)
+tests/fixtures/eodhd/

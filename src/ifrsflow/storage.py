@@ -3,7 +3,9 @@
 Every filing keeps its own version of each figure (including restated prior
 years), so the data can be queried two ways:
 
-* ``financials_latest``: the most recently filed value for each period.
+* ``financials_latest``: the most recently filed value for each period. A value
+  tagged with a substitute (``normalize.SUBSTITUTE_TAGS``) counts only when no filing
+  reports that period with a proper tag.
 * ``financials_as_of(DATE '2020-06-30')``: only what had been filed by that date
   (point-in-time, no look-ahead bias).
 """
@@ -15,7 +17,7 @@ from pathlib import Path
 import duckdb
 
 from ifrsflow.models import Company
-from ifrsflow.normalize import fiscal_year
+from ifrsflow.normalize import SUBSTITUTE_TAGS, fiscal_year
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -30,7 +32,7 @@ CREATE TABLE IF NOT EXISTS companies (
 );
 
 CREATE TABLE IF NOT EXISTS filings (
-    filing_id VARCHAR PRIMARY KEY,  -- 'edgar:<accession>' | 'esef:<fxo_id>'
+    filing_id VARCHAR PRIMARY KEY,  -- 'edgar:<cik>:<accession>' | 'esef:<fxo_id>'
     company_id VARCHAR NOT NULL REFERENCES companies(company_id),
     source VARCHAR NOT NULL,
     form VARCHAR,
@@ -70,7 +72,7 @@ CREATE OR REPLACE VIEW financials_latest AS
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (
         PARTITION BY company_id, period_end, item
-        ORDER BY filed_date DESC, filing_id DESC) AS rn
+        ORDER BY (item, source_tag) IN ({substitutes}), filed_date DESC, filing_id DESC) AS rn
     FROM financials_versions
 ) WHERE rn = 1;
 
@@ -78,11 +80,11 @@ CREATE OR REPLACE MACRO financials_as_of(as_of) AS TABLE
 SELECT * EXCLUDE (rn) FROM (
     SELECT *, row_number() OVER (
         PARTITION BY company_id, period_end, item
-        ORDER BY filed_date DESC, filing_id DESC) AS rn
+        ORDER BY (item, source_tag) IN ({substitutes}), filed_date DESC, filing_id DESC) AS rn
     FROM financials_versions
     WHERE filed_date <= as_of
 ) WHERE rn = 1;
-"""
+""".format(substitutes=", ".join(f"('{item}', '{tag}')" for item, tag in SUBSTITUTE_TAGS))
 
 DEFAULT_DB = "data/processed/ifrsflow.duckdb"
 
@@ -99,7 +101,10 @@ def upsert_company(con: duckdb.DuckDBPyConnection, company: Company) -> None:
     row = asdict(company)
     cols = list(row)
     updates = ", ".join(f"{c} = COALESCE(excluded.{c}, companies.{c})"
-                        for c in cols if c != "company_id")
+                        for c in cols if c not in ("company_id", "country"))
+    # earlier versions stored every SEC filer as a US company
+    updates += (", country = CASE WHEN excluded.cik IS NULL "
+                "THEN COALESCE(excluded.country, companies.country) ELSE excluded.country END")
     con.execute(
         f"INSERT INTO companies ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
         f"ON CONFLICT (company_id) DO UPDATE SET {updates}",
