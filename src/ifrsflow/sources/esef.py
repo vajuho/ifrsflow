@@ -4,37 +4,42 @@ each filing converted to xBRL-JSON.
 Raw layout:
     data/raw/esef/<LEI>/index.json      filing metadata as returned by the API
     data/raw/esef/<LEI>/<fxo_id>.json   one untouched xBRL-JSON per filing
+
+A period often has several filings: language versions, sometimes weeks apart, and
+interim reports. The metadata does not tell which are annual reports and can give the
+wrong period (Grieg Seafood's 2024 report is listed under 2025), so the period is read
+from the report itself.
 """
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import logging
+from collections import Counter, defaultdict
+from datetime import date, timedelta
 from pathlib import Path
 
+import requests
+
+from ifrsflow.files import write_file
 from ifrsflow.http import HttpClient, default_client
-from ifrsflow.models import Company, RawFiling
+from ifrsflow.models import Company, RawFiling, SourceDataError
 
 BASE_URL = "https://filings.xbrl.org"
+MIN_ANNUAL_DAYS, MAX_ANNUAL_DAYS = 350, 380  # a 52- or 53-week year is still a year
+log = logging.getLogger(__name__)
 
 
-def select_filings(filings: list[dict]) -> list[dict]:
-    """One filing per reporting period, ordered by period.
-
-    Filings without an xBRL-JSON (failed conversions) or without any date are
-    dropped. The same
-    report is often filed in several languages, sometimes weeks apart and some
-    without a publication date, so only the earliest-filed copy of each period is
-    kept (fewer validation errors breaks ties). Restated figures still arrive
-    as comparatives in the next year's report.
-    """
-    best: dict[str, dict] = {}
-    usable = (f for f in filings
-              if f["attributes"].get("json_url") and _stamp(f["attributes"]))
-    for f in sorted(usable, key=lambda f: (filed_date(f["attributes"]),
-                                           f["attributes"].get("error_count") or 0,
-                                           f["attributes"]["fxo_id"])):
-        best.setdefault(f["attributes"]["period_end"], f)
-    return [best[period] for period in sorted(best)]
+def candidates(filings: list[dict]) -> dict[str, list[dict]]:
+    """Listed period end -> its filings, the one to prefer first: the earliest filed, then
+    the one with fewest validation errors. Filings without an xBRL-JSON (failed
+    conversions) or without any date are left out."""
+    usable = [f for f in filings if f["attributes"].get("json_url") and _stamp(f["attributes"])]
+    usable.sort(key=lambda f: (filed_date(f["attributes"]), f["attributes"].get("error_count") or 0,
+                               f["attributes"]["fxo_id"]))
+    out: dict[str, list[dict]] = defaultdict(list)
+    for f in usable:
+        out[f["attributes"]["period_end"]].append(f)
+    return dict(sorted(out.items()))
 
 
 def filed_date(attrs: dict) -> str:
@@ -46,6 +51,68 @@ def filed_date(attrs: dict) -> str:
 
 def _stamp(attrs: dict) -> str | None:
     return attrs.get("published") or attrs.get("date_added") or attrs.get("processed")
+
+
+def oim_date(stamp: str, is_end: bool) -> date:
+    """Parse an xBRL-JSON date. Ends and instants at midnight are exclusive:
+    2025-01-01T00:00:00 means the close of 2024-12-31."""
+    day, _, clock = stamp.partition("T")
+    d = date.fromisoformat(day)
+    if is_end and clock.startswith("00:00"):
+        return d - timedelta(days=1)
+    return d
+
+
+def annual_period(payload: dict) -> date | None:
+    """The end of the fiscal year the report covers, or None for an interim report.
+    Some interim reports also show the last 12 months, but most of their figures are
+    for a shorter period."""
+    annual: Counter[date] = Counter()
+    shorter: Counter[date] = Counter()
+    for fact in payload.get("facts", {}).values():
+        start, sep, end = fact.get("dimensions", {}).get("period", "").partition("/")
+        if sep:
+            last = oim_date(end, is_end=True)
+            days = (last - oim_date(start, is_end=False)).days
+            if MIN_ANNUAL_DAYS <= days <= MAX_ANNUAL_DAYS:
+                annual[last] += 1
+            elif 0 < days < MIN_ANNUAL_DAYS:
+                shorter[last] += 1
+    if not annual:
+        return None
+    last = max(annual)
+    return None if shorter[last] > annual[last] else last
+
+
+def annual_reports(index: dict, folder: Path) -> list[tuple[dict, dict]]:
+    """The downloaded annual reports as (metadata, content), one per fiscal year end: the
+    preferred copy of each. Restated figures still arrive as comparatives in the next
+    year's report."""
+    best: dict[date, tuple[dict, dict]] = {}
+    unavailable = set(index.get("unavailable", []))
+    for period, filings in candidates(index["filings"]).items():
+        paths = [(f["attributes"], folder / f"{f['attributes']['fxo_id']}.json") for f in filings]
+        present = [(a, p) for a, p in paths if p.exists()]
+        if not present and not all(a["fxo_id"] in unavailable for a, _ in paths):
+            raise SourceDataError(f"the report for {period} is missing from {folder}; run fetch "
+                                  "again without --offline")
+        for attrs, path in present:
+            payload = _read(path)
+            if payload is None:
+                raise SourceDataError(f"{path} is damaged; run fetch again without --offline")
+            end = annual_period(payload)
+            if end and (end not in best or filed_date(attrs) < filed_date(best[end][0])):
+                best[end] = (attrs, payload)
+    return [best[end] for end in sorted(best)]
+
+
+def _read(path: Path) -> dict | None:
+    """The report, or None if the file is missing or damaged."""
+    try:
+        payload = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 class EsefSource:
@@ -62,25 +129,47 @@ class EsefSource:
     def fetch(self, company: Company, offline: bool = False) -> RawFiling:
         folder = self.raw_dir / company.lei
         index_path = folder / "index.json"
+        raw = RawFiling(company.company_id, self.name, str(index_path))
         if offline:
             if not index_path.exists():
-                raise FileNotFoundError(f"No cached ESEF data at {index_path}")
-            fetched_at = datetime.fromtimestamp(index_path.stat().st_mtime, tz=timezone.utc)
-            return RawFiling(company.company_id, self.name, fetched_at, str(index_path))
+                raise FileNotFoundError(f"no downloaded ESEF data at {index_path}")
+            return raw
 
         http = self._http or default_client()
         filings = self._list_filings(http, company.lei)
         if not filings:
-            raise LookupError(f"filings.xbrl.org has no filings for LEI {company.lei}")
-        folder.mkdir(parents=True, exist_ok=True)
-        for f in select_filings(filings):
-            target = folder / f"{f['attributes']['fxo_id']}.json"
-            if not target.exists():  # published filings do not change
-                resp = http.get(BASE_URL + f["attributes"]["json_url"])
-                target.write_bytes(resp.content)
-        index_path.write_text(json.dumps({"lei": company.lei, "filings": filings}, indent=1))
-        return RawFiling(company.company_id, self.name, datetime.now(timezone.utc),
-                         str(index_path))
+            raise LookupError(f"filings.xbrl.org has no reports by {company.name} ({company.lei})")
+        unavailable = []
+        for period, options in candidates(filings).items():
+            for f in options:  # the next one only if this is not the period's annual report
+                attrs = f["attributes"]
+                payload = self._report(http, attrs, folder, company.name)
+                if payload is None:
+                    unavailable.append(attrs["fxo_id"])
+                elif str(annual_period(payload)) == period:
+                    break
+        index = {"lei": company.lei, "filings": filings, "unavailable": unavailable}
+        write_file(index_path, json.dumps(index, indent=1).encode())
+        return raw
+
+    @staticmethod
+    def _report(http: HttpClient, attrs: dict, folder: Path, name: str) -> dict | None:
+        """One report: the file downloaded earlier (published filings do not change), else
+        a new download. None if the site does not have it."""
+        target = folder / f"{attrs['fxo_id']}.json"
+        payload = _read(target)
+        if payload is None:
+            log.info("downloading %s, report for %s", name, attrs["period_end"])
+            try:
+                resp = http.get(BASE_URL + attrs["json_url"])
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    raise
+                log.warning("filings.xbrl.org lists %s but does not have it", attrs["fxo_id"])
+                return None
+            payload = resp.json()  # a broken download is not saved
+            write_file(target, resp.content)
+        return payload
 
     @staticmethod
     def _list_filings(http: HttpClient, lei: str) -> list[dict]:
@@ -88,7 +177,12 @@ class EsefSource:
         params = {"page[size]": 100}
         out: list[dict] = []
         while url:
-            data = http.get_json(url, params=params)
+            try:
+                data = http.get_json(url, params=params)
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code == 404:
+                    return []
+                raise
             out.extend(data["data"])
             nxt = data.get("links", {}).get("next")
             url = (nxt if nxt.startswith("http") else BASE_URL + nxt) if nxt else None

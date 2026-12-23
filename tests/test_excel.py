@@ -1,5 +1,6 @@
 import re
 import zipfile
+from datetime import datetime
 
 import pytest
 from conftest import edgar_fact
@@ -177,7 +178,7 @@ def test_valuation_with_prices(export):
     assert [c.value for c in wb["Valuation"][4]][4] == "Latest (2025-03-01)"
     assert v["P/E"][2].value in ("", None)  # no 2023 price
     summary = values["Summary"]
-    assert any(str(c.value).startswith("Price as of 2025-03-01") for c in summary["A"])
+    assert any(str(c.value).startswith("Price source: test") for c in summary["A"])
 
 
 def test_foreign_price_needs_fx_rate(export):
@@ -235,7 +236,7 @@ def test_price_file_formats(tmp_path, text):
 
 @pytest.mark.parametrize(("text", "message"), [
     ("fiscal_year,price\n2024,\"1,234.5\"\n", "not a number"),
-    ("fiscal_year,price,retrieved\n2024,25,26.9.2025\n", "YYYY-MM-DD"),
+    ("fiscal_year,price,retrieved\n2024,25,9/26/2025\n", "YYYY-MM-DD"),
     ("year,price\n2024,25\n", "missing column"),
     ("fiscal_year,price\nFY24,25\n", "fiscal_year"),
 ])
@@ -507,3 +508,18 @@ def test_company_specific_debt_tag_is_named(tmp_path, xbrl_json_payload):
     assert "no cash figure" in missing["2024"]
     bal = rows(load_workbook(tmp_path / "t.xlsx", data_only=True)["Balance sheet"])
     assert bal["Interest-bearing debt"][2].value in (None, "")  # never used as debt
+
+
+def test_price_date_is_a_real_date(export):
+    # TEXT(date, "yyyy-mm-dd") would show wrongly in a Finnish Excel ("vvvv-kk-pp")
+    prices = "fiscal_year,price,currency,source,retrieved\nlatest,30,USD,test,2025-03-01\n"
+    wb, values = export(prices)
+    assert rows(values["Summary"], 0)["Price date / Kurssin päivä"][1].value == datetime(2025, 3, 1)
+    assert not any("TEXT(" in str(c.value) for ws in wb for r in ws.iter_rows() for c in r)
+
+
+def test_charts_with_missing_parts_are_left_out(export):
+    wb, _ = export()
+    complete = len(wb["Summary"]._charts)
+    wb, _ = export(AssetsCurrent=None)  # as in a bank's balance sheet
+    assert len(wb["Summary"]._charts) == complete - 1

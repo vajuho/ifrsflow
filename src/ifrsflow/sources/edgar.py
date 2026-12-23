@@ -1,17 +1,21 @@
-"""SEC EDGAR (US filers, plus foreign private issuers filing 20-F/40-F).
+"""SEC EDGAR (US filers, plus foreign companies filing 20-F/40-F).
 
 The XBRL company facts API returns every fact a company has reported, each
 tagged with the accession number and filing date it came from.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import logging
 from pathlib import Path
 
+import requests
+
+from ifrsflow.files import write_file
 from ifrsflow.http import HttpClient, default_client
 from ifrsflow.models import Company, RawFiling
 
 COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+log = logging.getLogger(__name__)
 
 
 class EdgarSource:
@@ -25,20 +29,20 @@ class EdgarSource:
     def can_handle(self, company: Company) -> bool:
         return company.cik is not None
 
-    def raw_path(self, company: Company) -> Path:
-        return self.raw_dir / f"{company.cik}.json"
-
     def fetch(self, company: Company, offline: bool = False) -> RawFiling:
-        path = self.raw_path(company)
+        path = self.raw_dir / f"{company.cik}.json"
         if offline:
             if not path.exists():
-                raise FileNotFoundError(f"No cached EDGAR data at {path}")
-            fetched_at = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+                raise FileNotFoundError(f"no downloaded EDGAR data at {path}")
         else:
+            log.info("downloading %s from SEC EDGAR", company.name)
             http = self._http or default_client()
-            resp = http.get(COMPANYFACTS_URL.format(cik=company.cik))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(resp.content)
-            fetched_at = datetime.now(timezone.utc)
-        return RawFiling(company_id=company.company_id, source=self.name,
-                         fetched_at=fetched_at, path=str(path))
+            try:
+                resp = http.get(COMPANYFACTS_URL.format(cik=company.cik))
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code == 404:
+                    raise LookupError(f"SEC EDGAR has no figures for {company.name}") from None
+                raise
+            resp.json()  # a broken download must not replace a good file
+            write_file(path, resp.content)
+        return RawFiling(company.company_id, self.name, str(path))

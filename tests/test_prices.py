@@ -1,230 +1,262 @@
-"""`ifrsflow prices`: parsing EODHD responses, split handling, and prices entered by hand.
-
-The EODHD responses in tests/fixtures/eodhd/ were recorded from the API with its
-documented `demo` token (AAPL.US, 2026-12-15). EODHD's terms forbid redistributing
-its data, so that folder is git-ignored and these tests skip where it is missing; to
-record it again: EODHD_API_KEY=demo ifrsflow prices AAPL, then copy
-data/raw/eodhd/AAPL.US_*.json there.
-
-Expected values come from outside the API:
-* Apple's 4-for-1 split: "trading will begin on a split-adjusted basis on August 31,
-  2020" (apple.com/newsroom/2020/07/apple-reports-third-quarter-results/).
-* AAPL close on 2026-12-14: 332.67 (stockanalysis.com/stocks/aapl/history).
-* EODHD's adjusted_close equals StatMuse's (dividend- and split-adjusted) closes,
-  52.46 on 2019-09-27 and 108.73 on 2020-09-25, so the as-traded `close` is the one
-  that differs from them.
-"""
+"""`ifrsflow prices` and the prices file. All prices and listings here are invented."""
 from __future__ import annotations
 
-import json
 from datetime import date
-from pathlib import Path
 
 import pytest
+import requests
 
 from ifrsflow.http import ConfigError
 from ifrsflow.models import Company
+from ifrsflow.pricefile import (
+    PriceFileError,
+    load_prices,
+    major_currency,
+    read_price_rows,
+    write_price_rows,
+)
 from ifrsflow.prices import (
     HOME_EXCHANGES,
     CallCounter,
+    Eodhd,
     PriceSourceError,
     api_key,
     close_on,
+    daily_limit,
     find_symbol,
     merge_prices,
     parse_closes,
     parse_splits,
     pick_openfigi,
-    read_price_file,
-    write_price_file,
+    pick_search,
+    previous_listing,
+    resolve_symbol,
 )
 
-FIXTURES = Path(__file__).parent / "fixtures"
-EODHD = FIXTURES / "eodhd"
-needs_eodhd = pytest.mark.skipif(not (EODHD / "AAPL.US_eod.json").exists(),
-                                 reason="recorded EODHD responses are not in the repo "
-                                        "(EODHD terms); see the module docstring")
-
-# Apple fiscal year ends (last Saturday of September) and 10-K filing dates (EDGAR)
-AAPL_YEAR_ENDS = {2019: date(2019, 9, 28), 2020: date(2020, 9, 26),
-                  2025: date(2025, 9, 27), 2026: date(2026, 9, 26)}
-AAPL_10K_FILED = {2019: date(2019, 10, 31), 2020: date(2020, 10, 30),
-                  2025: date(2025, 10, 31), 2026: date(2026, 10, 30)}
-
-
-def load(name):
-    return json.loads((EODHD / name).read_text())
+# A company with fiscal years ending on a Saturday and a 4-for-1 split on 2020-08-31
+YEAR_ENDS = {2019: date(2019, 9, 28), 2020: date(2020, 9, 26), 2025: date(2025, 9, 27)}
+REPORTS = {2019: date(2019, 10, 31), 2020: date(2020, 10, 30), 2025: date(2025, 10, 31)}
+CLOSES = parse_closes([
+    {"date": "2019-09-26", "close": 399.0, "adjusted_close": 98.0},
+    {"date": "2019-09-27", "close": 400.0, "adjusted_close": 98.3},
+    {"date": "2020-08-28", "close": 480.0, "adjusted_close": 118.0},
+    {"date": "2020-09-25", "close": 110.0, "adjusted_close": 108.0},
+    {"date": "2025-09-26", "close": 250.0, "adjusted_close": 250.0},
+    {"date": "2025-12-12", "close": 300.0, "adjusted_close": 300.0},
+    {"date": "2025-12-15", "close": None, "adjusted_close": None},
+])
+SPLITS = parse_splits([{"date": "2020-08-31", "split": "4.000000/1.000000"}])
 
 
-@pytest.fixture
-def aapl():
-    return parse_closes(load("AAPL.US_eod.json")), parse_splits(load("AAPL.US_splits.json"))
-
-
-def merge(closes, splits, existing=(), year_ends=AAPL_YEAR_ENDS, reports=AAPL_10K_FILED,
-          **kw):
-    rows, upd = merge_prices(list(existing), year_ends, reports, closes, splits, "USD", "USD",
-                             "AAPL.US", date(2026, 12, 15), **kw)
+def merge(closes=CLOSES, splits=SPLITS, existing=(), year_ends=YEAR_ENDS, reports=REPORTS,
+          currency="USD", **kw):
+    rows, upd = merge_prices(list(existing), year_ends, reports, closes, splits, currency, "USD",
+                             "TEST.US", date(2025, 12, 15), **kw)
     return {r["fiscal_year"]: r for r in rows}, upd
 
 
-@needs_eodhd
-def test_close_is_as_traded_not_adjusted(aapl):
-    closes, _ = aapl
-    raw = {r["date"]: r for r in load("AAPL.US_eod.json")}
-    assert raw["2019-09-27"]["adjusted_close"] == pytest.approx(52.46, abs=0.005)  # StatMuse
-    assert closes[date(2019, 9, 27)] == raw["2019-09-27"]["close"] == 218.82
-    assert closes[date(2026, 12, 14)] == 332.67  # stockanalysis.com
+def eodhd_row(year="2019", price="400", retrieved="2019-09-27", **kw):
+    return {"fiscal_year": year, "price": price, "currency": "USD", "retrieved": retrieved,
+            "source": "EODHD TEST.US close as traded, fetched 2025-01-02", **kw}
 
 
-@needs_eodhd
-def test_splits_parsed(aapl):
-    _, splits = aapl
-    assert (date(2020, 8, 31), 4.0) in splits  # Apple newsroom
-    assert (date(2014, 6, 9), 7.0) in splits
+def test_close_is_as_traded_not_adjusted():
+    assert CLOSES[date(2019, 9, 27)] == 400.0
+    assert date(2025, 12, 15) not in CLOSES
+    assert SPLITS == [(date(2020, 8, 31), 4.0)]
 
 
-@needs_eodhd
-def test_year_end_on_a_saturday_uses_the_friday_close(aapl):
-    closes, _ = aapl
-    assert close_on(closes, date(2025, 9, 27)) == (date(2025, 9, 26), closes[date(2025, 9, 26)])
-    assert close_on(closes, date(2016, 9, 24)) is None  # before the recorded history
+def test_year_end_on_a_saturday_uses_the_friday_close():
+    assert close_on(CLOSES, date(2019, 9, 28)) == (date(2019, 9, 27), 400.0)
+    assert close_on(CLOSES, date(2016, 9, 24)) is None
 
 
-@needs_eodhd
-def test_fiscal_years_get_the_price_as_traded_then(aapl):
-    rows, upd = merge(*aapl)
-    # FY2019 before the 4:1 split, FY2020 after it: each matches its own 10-K's EPS
-    assert float(rows["2019"]["price"]) == 218.82
-    assert float(rows["2020"]["price"]) == 112.28
+def test_fiscal_years_get_the_price_as_traded_then():
+    rows, upd = merge()
+    assert [rows[k]["price"] for k in ("2019", "2020", "2025", "latest")] == [
+        "400", "110", "250", "300"]
     assert rows["2019"]["retrieved"] == "2019-09-27"
-    assert rows["2019"]["source"].startswith("EODHD AAPL.US")
-    assert float(rows["latest"]["price"]) == 332.67
-    assert rows["latest"]["split_since_report"] == ""  # no split since the FY2026 10-K
+    assert rows["2019"]["source"].startswith("EODHD TEST.US")
+    assert rows["latest"]["split_since_report"] == ""
     assert upd.blank == {}
 
 
-@needs_eodhd
-def test_split_after_the_last_report_goes_on_the_latest_row(aapl):
-    closes, splits = aapl
-    # as run on 2020-09-25, when the FY2019 10-K was the latest report
-    closes = {d: c for d, c in closes.items() if d <= date(2020, 9, 25)}
-    rows, _ = merge(closes, splits, year_ends={2019: AAPL_YEAR_ENDS[2019]},
-                    reports={2019: AAPL_10K_FILED[2019]})
-    assert float(rows["latest"]["price"]) == 112.28
-    assert float(rows["latest"]["split_since_report"]) == 4
+def test_split_after_the_last_report_goes_on_the_latest_row():
+    closes = {d: c for d, c in CLOSES.items() if d <= date(2020, 9, 25)}
+    rows, _ = merge(closes, year_ends={2019: YEAR_ENDS[2019]}, reports={2019: REPORTS[2019]})
+    assert (rows["latest"]["price"], rows["latest"]["split_since_report"]) == ("110", "4")
 
 
-@needs_eodhd
-def test_split_between_year_end_and_report_leaves_the_year_blank(aapl):
-    # a hypothetical fiscal year ending 2020-08-28, reported after the split
-    rows, upd = merge(*aapl, year_ends={2020: date(2020, 8, 28)},
-                      reports={2020: date(2020, 10, 30)})
+def test_split_between_year_end_and_report_leaves_the_year_blank():
+    # also when an earlier run had filled it
+    rows, upd = merge(year_ends={2020: date(2020, 8, 28)}, reports={2020: REPORTS[2020]},
+                      existing=[eodhd_row("2020", "480", "2020-08-28")])
     assert rows["2020"]["price"] == ""
     assert "split" in upd.blank["2020"]
 
 
-@needs_eodhd
-def test_years_outside_the_history_stay_blank(aapl):
-    closes, splits = aapl
-    # the free plan returns about one year of history
-    closes = {d: c for d, c in closes.items() if d >= date(2025, 12, 15)}
-    rows, upd = merge(closes, splits)
-    assert rows["2019"]["price"] == rows["2025"]["price"] == ""
-    assert float(rows["2026"]["price"]) == closes[date(2026, 9, 25)]
-    assert set(upd.blank) == {"2019", "2020", "2025"}
+def test_years_outside_the_history_stay_blank_or_keep_the_earlier_close():
+    recent = {d: c for d, c in CLOSES.items() if d >= date(2025, 1, 1)}
+    rows, upd = merge(recent, existing=[eodhd_row()])
+    assert rows["2019"]["price"] == "400"  # filled by an earlier run
+    assert rows["2020"]["price"] == "" and set(upd.blank) == {"2020"}
 
 
-@needs_eodhd
-def test_prices_entered_by_hand_are_kept(aapl, tmp_path):
-    path = tmp_path / "AAPL.csv"
-    # a semicolon file with decimal commas, as Excel saves it in a Finnish locale
-    path.write_text("sep=;\nfiscal_year;fiscal_year_end;price;currency;source;retrieved\n"
-                    "2025;2025-09-27;250,00;USD;my broker;2025-09-26\n"
-                    "2020;2020-09-26;;USD;;\n"
-                    "latest;;300,5;USD;Nasdaq;2026-12-01\n")
-    existing, delimiter = read_price_file(path)
-    rows, upd = merge(*aapl, existing=existing, delimiter=delimiter)
-    write_price_file(path, list(rows.values()), delimiter)
-    again, _ = read_price_file(path)
-    by_year = {r["fiscal_year"]: r for r in again}
-    assert by_year["2025"]["price"] == "250,00" and by_year["2025"]["source"] == "my broker"
-    assert by_year["latest"]["price"] == "300,5" and by_year["latest"]["source"] == "Nasdaq"
-    assert by_year["2020"]["price"] == "112,28"  # the empty row is filled
+FINNISH = ("fiscal_year;fiscal_year_end;price;currency;source;retrieved;my notes\n"
+           "2015;26.9.2015;99,50;USD;välittäjä;25.9.2015;ostin\n"
+           "2025;27.9.2025;1\u00a0250,00;USD;välittäjä;26.9.2025;\n"
+           "2020;26.9.2020;;USD;;;\n"
+           ";;;;;;\n"
+           "latest;;300,5;USD;Nasdaq;1.12.2025;\n")
+
+
+def test_a_file_saved_by_finnish_excel(tmp_path):
+    path = tmp_path / "p.csv"
+    path.write_bytes(FINNISH.encode("cp1252"))
+    prices = load_prices(path)
+    assert prices["2025"]["price"] == 1250.0
+    assert prices["2025"]["retrieved"] == date(2025, 9, 26)
+    assert prices["2025"]["source"] == "välittäjä"
+    assert prices["latest"]["price"] == 300.5 and prices["2020"]["price"] is None
+
+
+def test_prices_entered_by_hand_are_kept(tmp_path):
+    path = tmp_path / "p.csv"
+    path.write_bytes(FINNISH.encode("cp1252"))
+    existing, delimiter = read_price_rows(path)
+    rows, upd = merge(existing=existing, delimiter=delimiter)
+    write_price_rows(path, list(rows.values()), delimiter)
+    again = {r["fiscal_year"]: r for r in read_price_rows(path)[0]}
+    assert again["2025"]["price"] == "1\u00a0250,00" and again["2025"]["source"] == "välittäjä"
+    assert again["latest"]["price"] == "300,5"
+    # a year outside the export and a column of the user's own survive too
+    assert again["2015"]["price"] == "99,50" and again["2015"]["my notes"] == "ostin"
+    assert again["2020"]["price"] == "110"  # the empty row is filled
     assert sorted(upd.kept_manual) == ["2025", "latest"]
-    assert path.read_text().startswith("sep=;")
+    assert list(rows) == ["2015", "2019", "2020", "2025", "latest"]
+    assert path.read_bytes().startswith(b"sep=;\r\n") and b"\r\r\n" not in path.read_bytes()
 
 
-@needs_eodhd
-def test_earlier_eodhd_rows_are_refreshed_or_kept(aapl):
-    closes, splits = aapl
-    earlier = [{"fiscal_year": "2019", "price": "218.82", "currency": "USD",
-                "source": "EODHD AAPL.US close as traded, fetched 2026-01-02",
-                "retrieved": "2019-09-27"}]
-    recent = {d: c for d, c in closes.items() if d >= date(2025, 12, 15)}
-    rows, upd = merge(recent, splits, existing=earlier)
-    assert rows["2019"]["price"] == "218.82"  # outside today's history, not erased
-    assert "2019" not in upd.blank
+def test_exchange_rate_is_dropped_with_the_price_it_belongs_to():
+    old = [eodhd_row(currency="SEK", fx_rate="0.10"),
+           eodhd_row("latest", "290", "2025-12-01", currency="SEK", fx_rate="0.11")]
+    rows, upd = merge(existing=old, currency="SEK")
+    assert rows["2019"]["fx_rate"] == "0.10"   # same day and currency
+    assert rows["latest"]["fx_rate"] == ""     # a new day
+    assert upd.needs_fx == ["2020", "2025", "latest"]
 
 
-def figi(name):
-    # recorded POST https://api.openfigi.com/v3/search with
-    # {"query": <company name>, "exchCode": <exchange>, "securityType2": "Common Stock"}
-    return json.loads((FIXTURES / f"openfigi_search_{name}.json").read_text())
+def test_pence_are_converted_to_pounds(tmp_path):
+    assert major_currency("GBp") == major_currency("gbx") == ("GBP", 100)
+    assert major_currency("gbp") == ("GBP", 1)
+    rows, _ = merge(currency="GBX")
+    assert (rows["2019"]["price"], rows["2019"]["currency"]) == ("4", "GBP")
+    path = tmp_path / "p.csv"
+    path.write_text("fiscal_year,price,currency\n2024,2550,GBp\n")
+    assert load_prices(path)["2024"]["price"] == 25.5
+    assert load_prices(path)["2024"]["currency"] == "GBP"
 
 
-# EODHD symbols checked on eodhd.com/exchange/{CO,ST,OL} and for KONE given by the user
-@pytest.mark.parametrize("fixture,name,country,expected", [
-    ("kone_fh", "KONE OYJ", "FI", ("KNEBV.HE", "EUR")),
-    ("novo_dc", "NOVO NORDISK A/S", "DK", ("NOVO-B.CO", "DKK")),  # NOVOB on OpenFIGI
-    ("equinor_no", "EQUINOR ASA", "NO", ("EQNR.OL", "NOK")),
+def test_the_same_year_twice_is_refused(tmp_path):
+    path = tmp_path / "p.csv"
+    path.write_text("fiscal_year,price\n2024,1\n2024,2\n")
+    with pytest.raises(PriceFileError, match="line 3: 2024 is in the file twice"):
+        load_prices(path)
+
+
+def listings(*pairs, exch="FH"):
+    return {"data": [{"ticker": t, "name": n, "exchCode": exch, "securityType2": "Common Stock"}
+                     for t, n in pairs]}
+
+
+@pytest.mark.parametrize("ticker,name,country,expected", [
+    ("AAAV", "AAA OYJ-B", "FI", ("AAAV.HE", "EUR")),
+    ("BBBB", "BBB A/S-B", "DK", ("BBB-B.CO", "DKK")),
+    ("CCC", "CCC ASA", "NO", ("CCC.OL", "NOK")),
 ])
-def test_openfigi_listing_to_eodhd_symbol(fixture, name, country, expected):
-    assert pick_openfigi(figi(fixture), name, HOME_EXCHANGES[country]) == expected
+def test_openfigi_listing_to_eodhd_symbol(ticker, name, country, expected):
+    assert pick_openfigi(listings((ticker, name)), name, HOME_EXCHANGES[country]) == expected
 
 
-@pytest.mark.parametrize("fixture,name,country", [
-    ("volvo_ss", "VOLVO AB", "SE"),        # VOLVB, VOLVA and Volvo Car's VOLCARB
-    ("carlsberg_dc", "CARLSBERG AS", "DK"),  # CARLB and CARLA
-])
-def test_several_share_classes_need_symbol(fixture, name, country):
+def test_unclear_listings_need_symbol():
+    two = listings(("DDDB", "DDD AB-B SHS"), ("DDDA", "DDD AB-A SHS"))
     with pytest.raises(PriceSourceError, match="--symbol"):
-        pick_openfigi(figi(fixture), name, HOME_EXCHANGES[country])
-
-
-def test_share_class_on_an_unverified_exchange_needs_symbol():
-    # Oslo: no share-class listing was checked, so NOVOB's form is not assumed there
-    novo_on_oslo = {"data": [{**figi("novo_dc")["data"][0], "exchCode": "NO"}]}
+        pick_openfigi(two, "DDD AB", HOME_EXCHANGES["SE"])
+    # Oslo: how EODHD writes share classes there has not been checked
     with pytest.raises(PriceSourceError, match="not verified"):
-        pick_openfigi(novo_on_oslo, "NOVO NORDISK A/S", HOME_EXCHANGES["NO"])
+        pick_openfigi(listings(("BBBB", "BBB ASA-B")), "BBB ASA", HOME_EXCHANGES["NO"])
 
 
-def test_symbol_for_us_filers():
-    aapl = Company(company_id="cik:0000320193", name="Apple Inc.", ticker="AAPL",
-                   cik="0000320193")
-    assert find_symbol(aapl, "USD", eodhd=None, http=None) == ("AAPL.US", "USD")
-    novo = Company(company_id="cik:0000353278", name="NOVO NORDISK A S", ticker="NVO",
-                   cik="0000353278")
-    with pytest.raises(PriceSourceError, match="ADR"):
-        find_symbol(novo, "DKK", eodhd=None, http=None)
-    stored = Company(company_id="lei:x", name="KONE OYJ", ticker="KNEBV.HE")
-    assert find_symbol(stored, "EUR", eodhd=None, http=None) == ("KNEBV.HE", "EUR")
+def test_search_by_isin_takes_the_primary_listing():
+    hits = [{"Code": "EEE", "Exchange": "LSE", "ISIN": "X", "Currency": "GBX", "isPrimary": True},
+            {"Code": "EEE", "Exchange": "F", "ISIN": "X", "Currency": "EUR", "isPrimary": False}]
+    assert pick_search(hits, "X") == ("EEE.LSE", "GBX")
+
+
+def test_symbol_for_sec_filers():
+    us = Company("cik:1", "Test Inc.", ticker="TEST", cik="1")
+    assert find_symbol(us, "USD", None, None, form="10-K") == ("TEST.US", "USD")
+    for currency, form in (("DKK", "20-F"), ("USD", "20-F"), ("USD", "40-F/A")):
+        with pytest.raises(PriceSourceError, match="ADR"):
+            find_symbol(us, currency, None, None, form=form)
+
+
+def test_the_listing_used_last_time_is_used_again():
+    rows = [eodhd_row(currency="CHF", source="EODHD FFF.SW close as traded, fetched x")]
+    assert previous_listing(rows) == ("FFF.SW", "CHF")
+    assert previous_listing([{"price": "5", "source": "my broker"}]) is None
+    company = Company("cik:1", "Test", ticker="TEST", cik="1")
+    assert resolve_symbol(company, "CHF", None, previous=("FFF.SW", "CHF")) == ("FFF.SW", "CHF")
+    with pytest.raises(PriceSourceError, match="--currency"):
+        resolve_symbol(company, "CHF", None, symbol="GGG.PA")
+
+
+def test_london_prices_need_an_explicit_currency():
+    company = Company("lei:1", "Test plc", lei="1")
+    with pytest.raises(PriceSourceError, match="GBX"):
+        resolve_symbol(company, "GBP", None, symbol="HHH.LSE", previous=("HHH.LSE", "GBP"))
+    assert resolve_symbol(company, "GBP", None, symbol="HHH.LSE", currency="GBX") == (
+        "HHH.LSE", "GBX")
+
+
+@pytest.mark.parametrize("error", [
+    requests.ConnectionError("Max retries: /api/eod/X?api_token=SECRET"),
+    requests.HTTPError("403 for url https://eodhd.com/api/eod/X?api_token=SECRET"),
+])
+def test_the_api_key_is_never_in_an_error(error, tmp_path):
+    class Http:
+        def get_json(self, url, params=None, retries=None):
+            assert retries == 0  # each retry would use up a call
+            raise error
+
+    eodhd = Eodhd("SECRET", http=Http(), counter=CallCounter(tmp_path / "usage.json"))
+    with pytest.raises(PriceSourceError) as exc:
+        eodhd.splits("TEST.US")
+    assert "SECRET" not in str(exc.value)
+    assert exc.value.__suppress_context__  # nor in the traceback
+    assert eodhd.counter.made == 1
 
 
 def test_daily_call_limit(tmp_path):
-    counter = CallCounter(tmp_path / "usage.json", limit=2, today=date(2026, 12, 15))
+    path = tmp_path / "usage.json"
+    counter = CallCounter(path, limit=2, today=date(2026, 12, 15))
     counter.take()
     counter.take()
     with pytest.raises(PriceSourceError, match="daily limit"):
         counter.take()
     counter.take("demo")  # the demo token has its own quota
-    again = CallCounter(tmp_path / "usage.json", limit=2, today=date(2026, 12, 15))
-    assert again.used() == 2
-    assert CallCounter(tmp_path / "usage.json", today=date(2026, 12, 16)).used() == 0
+    assert CallCounter(path, limit=2, today=date(2026, 12, 15)).used() == 2
+    assert CallCounter(path, today=date(2026, 12, 16)).used() == 0
+    path.write_text("{")
+    assert CallCounter(path).used() == 0
 
 
-def test_missing_key_message(monkeypatch, tmp_path):
-    monkeypatch.setattr("ifrsflow.prices.load_dotenv", lambda: None)  # ignore a real .env
+def test_settings_from_the_environment(monkeypatch):
+    monkeypatch.setattr("ifrsflow.prices.load_env", lambda: None)  # ignore a real .env
     monkeypatch.delenv("EODHD_API_KEY", raising=False)
+    monkeypatch.delenv("EODHD_DAILY_LIMIT", raising=False)
     with pytest.raises(ConfigError, match="EODHD_API_KEY"):
         api_key()
+    assert daily_limit() == 20
+    monkeypatch.setenv("EODHD_DAILY_LIMIT", "100000")
+    assert daily_limit() == 100_000

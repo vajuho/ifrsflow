@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 GENERIC_USER_AGENT = "ifrsflow/0.1 (python-requests)"
 SEC_HOSTS = {"www.sec.gov", "data.sec.gov"}
@@ -26,14 +26,20 @@ class ConfigError(RuntimeError):
     pass
 
 
+def load_env() -> None:
+    """Read .env from the folder the command is run in, or the nearest one above it."""
+    load_dotenv(find_dotenv(usecwd=True))
+
+
 def sec_user_agent() -> str:
-    load_dotenv()
+    load_env()
     ua = os.environ.get("SEC_USER_AGENT", "").strip()
     if not ua or "example.com" in ua:
+        problem = "still has the example value" if ua else "is not set"
         raise ConfigError(
-            "SEC_USER_AGENT is not set. Copy .env.example to .env and put your "
-            "name and email in it (SEC requires this)."
-        )
+            f"SEC_USER_AGENT {problem}. SEC asks automated clients for a name and email: "
+            "copy .env.example to .env and put yours in it. European companies can be "
+            "fetched without it.")
     return ua
 
 
@@ -65,8 +71,10 @@ class HttpClient:
             time.sleep(wait)
         self._last_request[host] = time.monotonic()
 
-    def get(self, url: str, params: dict | None = None) -> requests.Response:
+    def get(self, url: str, params: dict | None = None,
+            retries: int | None = None) -> requests.Response:
         host = urlparse(url).netloc
+        retries = self.retries if retries is None else retries
         attempt = 0
         while True:
             self._throttle(host)
@@ -74,19 +82,21 @@ class HttpClient:
             try:
                 resp = self.session.get(url, params=params, headers=self._headers(host),
                                         timeout=self.timeout)
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt >= self.retries:
+            except (requests.ConnectionError, requests.Timeout,
+                    requests.exceptions.ChunkedEncodingError):  # cut off midway
+                if attempt >= retries:
                     raise
             else:
-                if resp.status_code not in RETRY_STATUSES or attempt >= self.retries:
+                if resp.status_code not in RETRY_STATUSES or attempt >= retries:
                     resp.raise_for_status()
                     return resp
                 delay = retry_after(resp) or delay
             time.sleep(delay)
             attempt += 1
 
-    def get_json(self, url: str, params: dict | None = None) -> Any:
-        return self.get(url, params=params).json()
+    def get_json(self, url: str, params: dict | None = None,
+                 retries: int | None = None) -> Any:
+        return self.get(url, params=params, retries=retries).json()
 
 
 _default: HttpClient | None = None

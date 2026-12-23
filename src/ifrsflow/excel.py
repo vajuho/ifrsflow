@@ -467,16 +467,16 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
 
     key_items = [(label, book.ref(key, last, sheet), fmt) for label, sheet, key, fmt in KEY_FIGURES]
     after_key = block(11, f"Key figures FY{fy} / Avainluvut", key_items, light_from=5)
-    value_items = [(label, book.ref(key, latest_col, VALUATION), fmt)
-                   for label, key, fmt in VALUATION_FIGURES]
-    after_value = block(after_key + 1, "Valuation (latest) / Arvostus", value_items, light_from=0)
     m = book.rows[MARKET]["latest"]
     md = f"'{MARKET}'!"
+    value_items = [("Price date / Kurssin päivä", f"{md}F{m}", DATE),
+                   *((label, book.ref(key, latest_col, VALUATION), fmt)
+                     for label, key, fmt in VALUATION_FIGURES)]
+    after_value = block(after_key + 1, "Valuation (latest) / Arvostus", value_items, light_from=0)
     book.put(s, after_value, 1,
              f'=IF(COUNT({md}C{m})<1,"No latest share price yet: enter it on the Market data '
              f'sheet.",IF(COUNT({md}H{m})<1,"The latest price is in "&{md}D{m}&": enter the FX '
-             f'rate on the Market data sheet.","Price as of "&IF(COUNT({md}F{m})=1,TEXT({md}F{m},"yyyy-mm-dd"),'
-             f'"(date not given)")&", source: "&{md}E{m}))',
+             f'rate on the Market data sheet.","Price source: "&{md}E{m}))',
              italic=True, font_color=GREY, font_size=8)
     gaps = f"'{VALUATION}'!{latest_col}{book.rows[VALUATION]['missing_inputs']}"
     book.put(s, after_value + 1, 1, f'=IF({gaps}="","","Blank because: "&{gaps})',
@@ -489,13 +489,10 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
     def b(key):
         return book.ref(key, last)
 
-    def reported(key):
-        return fy in data.values.get(key, {})
-
     # total liabilities is a formula (L&E − equity) where it is not reported
     noncurrent = (f"{b('total_liabilities')}-{b('current_liabilities')}",
                   [b("total_liabilities"), b("current_liabilities")])
-    has_cost = reported("cost_of_revenue")
+    has_cost = data.get("cost_of_revenue", fy) is not None
     operating = (f"{b('revenue')}-{b('cost_of_revenue')}-{b('operating_income')}" if has_cost
                  else f"{b('revenue')}-{b('operating_income')}")
     blocks = [
@@ -528,14 +525,16 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
         for label, expr, required in slices:
             r += 1
             book.put(s, r, 8, label, font_color=GREY, **line)
-            book.guarded(s, r, 9, f"MAX(0,{expr})", required, fallback="0", num_format=AMT,
+            book.guarded(s, r, 9, f"MAX(0,{expr})", required, num_format=AMT,
                          align="right", font_color=GREY, **line)
-        pies.append((first, r))
+        # a pie with a missing part would look complete (banks have no current assets)
+        complete = all(isinstance(book.value(s, i, 9), (int, float)) for i in range(first, r + 1))
+        pies.append((first, r) if complete else None)
         r += 1
     book.put(s, r, 8, "Negative slices are shown as 0 (MAX(0, ...)); see the statements.",
              italic=True, font_color=GREY, font_size=8)
-    if not reported("operating_income"):  # e.g. banks: no meaningful revenue split
-        pies = pies[:2]
+    if (data.get("total_equity", fy) or 0) < 0:
+        pies[1] = None  # funding cannot be drawn as shares of a whole
 
     # charts header bar, then the grid below it
     bar = max(after_value + 2, r + 2)
@@ -551,7 +550,10 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
 
     w3 = (total - 2 * gap) / 3
     pie_titles = [f"Assets FY{fy}", f"Funding FY{fy}", f"Where revenue went FY{fy}"]
-    for i, (first, end) in enumerate(pies):
+    for i, slices in enumerate(pies):
+        if slices is None:
+            continue
+        first, end = slices
         chart = book.wb.add_chart({"type": "pie"})
         chart.add_series({
             "categories": [s, first - 1, 7, end - 1, 7],
@@ -573,9 +575,11 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
         bars.add_series({"name": [INCOME, rr - 1, 0], "categories": [INCOME, 3, 2, 3, 1 + n],
                          "values": [INCOME, rr - 1, 2, rr - 1, 1 + n],
                          "fill": {"color": colour}, "border": {"none": True}, "gap": 60})
-    _chart_style(bars, f"Revenue and net income ({data.currency} bn)")
+    largest = max((abs(v) for v in data.values.get("revenue", {}).values()), default=0)
+    billions = largest >= 10_000
+    _chart_style(bars, f"Revenue and net income ({data.currency} {'bn' if billions else 'm'})")
     bars.set_y_axis(_axis({"display_units": "thousands", "display_units_visible": False,
-                           "num_format": "0"}))
+                           "num_format": "0"} if billions else {"num_format": "#,##0"}))
     bars.set_x_axis(_axis(gridlines=False))
     place(bars, 0, y2, w2, 260)
 

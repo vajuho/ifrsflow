@@ -112,6 +112,8 @@ class Book:
                 if isinstance(result, XLError):
                     errors.append((sheet, xl_rowcol_to_cell(r, c), result.code))
                     result = result.code
+                if isinstance(result, date):  # Excel stores dates as day numbers
+                    result = (result - date(1899, 12, 30)).days
                 ws.write_formula(r, c, v, fmt, "" if result is None else result)
             elif isinstance(v, date):
                 ws.write_datetime(r, c, v, fmt)

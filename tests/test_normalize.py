@@ -5,13 +5,12 @@ import pytest
 
 from ifrsflow.models import RawFiling
 from ifrsflow.normalize import (
-    _oim_date,
     annual_rows,
     detect_standard,
     fiscal_year,
-    is_annual_report,
     normalize,
     normalize_edgar,
+    oim_date,
     xbrl_json_facts,
 )
 
@@ -68,10 +67,10 @@ def test_filing_period_end_and_fiscal_year(edgar_payload):
 
 
 def test_oim_dates():
-    assert _oim_date("2025-01-01T00:00:00", is_end=True) == date(2024, 12, 31)
-    assert _oim_date("2024-01-01T00:00:00", is_end=False) == date(2024, 1, 1)
-    assert _oim_date("2024-12-31", is_end=True) == date(2024, 12, 31)
-    assert _oim_date("2024-12-31T24:00:00", is_end=True) == date(2024, 12, 31)
+    assert oim_date("2025-01-01T00:00:00", is_end=True) == date(2024, 12, 31)
+    assert oim_date("2024-01-01T00:00:00", is_end=False) == date(2024, 1, 1)
+    assert oim_date("2024-12-31", is_end=True) == date(2024, 12, 31)
+    assert oim_date("2024-12-31T24:00:00", is_end=True) == date(2024, 12, 31)
 
 
 def test_xbrl_json(xbrl_json_payload):
@@ -94,18 +93,10 @@ def test_normalize_esef_from_raw_files(tmp_path, xbrl_json_payload):
              "published": "2025-03-01 08:00:00", "json_url": "/x.json", "error_count": 0}
     (folder / "index.json").write_text(json.dumps({"filings": [{"attributes": attrs}]}))
     (folder / "LEI-2024-12-31-ESEF-FI-0.json").write_text(json.dumps(xbrl_json_payload))
-    raw = RawFiling("lei:LEI", "esef", None, str(folder / "index.json"))
+    raw = RawFiling("lei:LEI", "esef", str(folder / "index.json"))
     rows = normalize(raw)
     assert rows and all(r["filed_date"] == date(2025, 3, 1) for r in rows)
     assert rows[0]["filing_id"] == "esef:LEI-2024-12-31-ESEF-FI-0"
-
-
-def test_interim_report_is_not_annual(xbrl_json_payload):
-    assert is_annual_report(xbrl_json_payload)
-    h1 = {"facts": {"f1": {"value": "900.0", "dimensions": {
-        "concept": "ifrs-full:Revenue", "entity": "scheme:LEI", "unit": "iso4217:EUR",
-        "period": "2024-01-01T00:00:00/2024-07-01T00:00:00"}}}}
-    assert not is_annual_report(h1)
 
 
 @pytest.mark.parametrize("tag,is_debt", [

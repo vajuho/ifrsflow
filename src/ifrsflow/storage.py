@@ -101,7 +101,10 @@ def upsert_company(con: duckdb.DuckDBPyConnection, company: Company) -> None:
     row = asdict(company)
     cols = list(row)
     updates = ", ".join(f"{c} = COALESCE(excluded.{c}, companies.{c})"
-                        for c in cols if c != "company_id")
+                        for c in cols if c not in ("company_id", "country"))
+    # earlier versions stored every SEC filer as a US company
+    updates += (", country = CASE WHEN excluded.cik IS NULL "
+                "THEN COALESCE(excluded.country, companies.country) ELSE excluded.country END")
     con.execute(
         f"INSERT INTO companies ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
         f"ON CONFLICT (company_id) DO UPDATE SET {updates}",

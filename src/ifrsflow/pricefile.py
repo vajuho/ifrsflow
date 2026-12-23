@@ -1,91 +1,149 @@
-"""The prices file (CSV): reading, and writing the template to fill in."""
+"""The prices file (CSV): reading it, writing it, and the template to fill in.
+
+People edit this file in Excel, so what Excel saves must be readable: a semicolon file
+with decimal commas, dates such as 31.12.2024 and Windows encoding in a Finnish locale.
+"""
 from __future__ import annotations
 
 import csv
+import io
+import re
 from datetime import date
 from pathlib import Path
 
 import duckdb
 
 from ifrsflow.company_data import load_company
+from ifrsflow.files import write_file
 from ifrsflow.models import Company
+
+PRICE_COLUMNS = ["fiscal_year", "fiscal_year_end", "price", "currency", "source", "retrieved",
+                 "fx_rate", "split_since_report"]
+# Some exchanges quote in hundredths of the currency: London in pence
+MINOR_UNITS = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ZAC": "ZAR", "ILA": "ILS"}
+_FINNISH_DATE = re.compile(r"(\d{1,2})\.(\d{1,2})\.(\d{4})")
 
 
 class PriceFileError(ValueError):
-    """The --prices CSV cannot be read."""
+    """The prices file cannot be read."""
 
 
-def load_prices(path: Path | None) -> dict[str, dict]:
-    """CSV columns: fiscal_year (a year or 'latest'), price, currency, source,
-    retrieved (YYYY-MM-DD), and optionally fx_rate (price currency -> statement
-    currency) and split_since_report (on the 'latest' row, e.g. 10 for 10:1).
-    Semicolon-separated files may use a decimal comma."""
-    if not path:
-        return {}
-    text = Path(path).read_text(encoding="utf-8-sig")
-    if text.lower().startswith("sep="):  # Excel's separator hint, as in the template
-        text = text.split("\n", 1)[1] if "\n" in text else ""
-    header = next(iter(text.splitlines()), "")
+def major_currency(code: str) -> tuple[str, int]:
+    """('GBX' or 'GBp') -> ('GBP', 100): the currency, and what to divide the price by."""
+    code = code.strip()
+    unit = code if code in MINOR_UNITS else code.upper()
+    return (MINOR_UNITS[unit], 100) if unit in MINOR_UNITS else (unit, 1)
+
+
+def parse_number(text: str, delimiter: str = ",") -> float | None:
+    """'1234.56', or in a semicolon file also '1 234,56' and '1.234,56'."""
+    raw = re.sub(r"\s", "", text)  # \s covers the non-breaking spaces Excel writes
+    if not raw:
+        return None
+    if delimiter == ";" and "," in raw:
+        raw = raw.replace(".", "").replace(",", ".")
+    return float(raw)
+
+
+def parse_date(text: str) -> date | None:
+    text = text.strip()
+    if not text:
+        return None
+    if m := _FINNISH_DATE.fullmatch(text):
+        return date(int(m[3]), int(m[2]), int(m[1]))
+    return date.fromisoformat(text)
+
+
+def read_price_rows(path: Path) -> tuple[list[dict[str, str]], str]:
+    """The file's rows as text, checked, and the delimiter it uses."""
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")
+    lines = text.splitlines()
+    first = 1
+    if lines and lines[0].lower().startswith("sep="):  # tells Excel the separator
+        lines, first = lines[1:], 2
+    header = lines[0] if lines else ""
     delimiter = ";" if header.count(";") > header.count(",") else ","
-
-    def number(row, key, line):
-        raw = (row.get(key) or "").strip().replace(" ", "")
-        if not raw:
-            return None
-        if delimiter == ";":
-            raw = raw.replace(",", ".")
-        try:
-            return float(raw)
-        except ValueError:
-            raise PriceFileError(f"{path}, line {line}: {key} {raw!r} is not a number "
-                                 "(write 1234.56)") from None
-
-    out = {}
-    reader = csv.DictReader(text.splitlines(), delimiter=delimiter)
-    missing = {"fiscal_year", "price"} - set(reader.fieldnames or [])
+    reader = csv.DictReader(lines, delimiter=delimiter)
+    missing = {"fiscal_year", "price"} - {(f or "").strip() for f in reader.fieldnames or []}
     if missing:
         raise PriceFileError(f"{path}: missing column(s) {', '.join(sorted(missing))}; "
                              "expected fiscal_year,price,currency,source,retrieved")
-    for line, row in enumerate(reader, start=2):
-        key = (row.get("fiscal_year") or "").strip().lower()
+    rows, seen = [], set()
+    for record in reader:
+        row = {k.strip(): (v or "").strip() for k, v in record.items() if k and k.strip()}
+        if not any(row.values()):
+            continue
+        where = f"{path}, line {first + reader.line_num - 1}"
+        key = row["fiscal_year"] = row["fiscal_year"].lower()
         if key != "latest" and not key.isdigit():
-            raise PriceFileError(f"{path}, line {line}: fiscal_year must be a year or "
-                                 f"'latest', not {key!r}")
-        retrieved = (row.get("retrieved") or "").strip()
+            raise PriceFileError(f"{where}: fiscal_year must be a year or 'latest', not {key!r}")
+        if key in seen:
+            raise PriceFileError(f"{where}: {key} is in the file twice")
+        seen.add(key)
+        for column in ("price", "fx_rate", "split_since_report"):
+            value = row.get(column, "")
+            try:
+                parse_number(value, delimiter)
+            except ValueError:
+                raise PriceFileError(f"{where}: {column} {value!r} is not a number "
+                                     "(write 1234.56)") from None
         try:
-            retrieved_date = date.fromisoformat(retrieved) if retrieved else None
+            parse_date(row.get("retrieved", ""))
         except ValueError:
-            raise PriceFileError(f"{path}, line {line}: retrieved {retrieved!r} must be "
+            raise PriceFileError(f"{where}: retrieved {row['retrieved']!r} must be "
                                  "YYYY-MM-DD") from None
-        out[key] = {
-            "price": number(row, "price", line),
-            "currency": (row.get("currency") or "").strip().upper(),
-            "source": (row.get("source") or "").strip(),
-            "retrieved": retrieved_date,
-            "fx_rate": number(row, "fx_rate", line),
-            "split": number(row, "split_since_report", line),
+        rows.append(row)
+    return rows, delimiter
+
+
+def load_prices(path: Path | None) -> dict[str, dict]:
+    """{fiscal year or 'latest': price, currency, source, retrieved, fx_rate, split}.
+    Prices in pence are converted to pounds."""
+    if not path:
+        return {}
+    rows, delimiter = read_price_rows(path)
+    out = {}
+    for row in rows:
+        price = parse_number(row["price"], delimiter)
+        currency, divisor = major_currency(row.get("currency", ""))
+        out[row["fiscal_year"]] = {
+            "price": price if price is None else price / divisor,
+            "currency": currency,
+            "source": row.get("source", ""),
+            "retrieved": parse_date(row.get("retrieved", "")),
+            "fx_rate": parse_number(row.get("fx_rate", ""), delimiter),
+            "split": parse_number(row.get("split_since_report", ""), delimiter),
         }
     return out
 
 
-PRICE_COLUMNS = ["fiscal_year", "fiscal_year_end", "price", "currency", "source", "retrieved",
-                 "fx_rate", "split_since_report"]
+def write_price_rows(path: Path, rows: list[dict], delimiter: str = ",") -> None:
+    """Write the file, with any columns the user added."""
+    extra = dict.fromkeys(k for row in rows for k in row if k not in PRICE_COLUMNS)
+    buf = io.StringIO()
+    buf.write(f"sep={delimiter}\r\n")  # so that Excel splits the columns in any locale
+    writer = csv.DictWriter(buf, fieldnames=[*PRICE_COLUMNS, *extra], delimiter=delimiter,
+                            restval="")
+    writer.writeheader()
+    writer.writerows(rows)
+    write_file(path, buf.getvalue().encode("utf-8"))
 
 
 def write_price_template(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
                          years: int = 10) -> Path:
     """A prices file to fill in: one row per fiscal year with its year-end date (the
-    day whose closing price is wanted), and a 'latest' row. Not overwritten."""
+    day whose closing price is wanted), and a 'latest' row. Never overwrites a file."""
     path = Path(path)
     if path.exists():
         raise FileExistsError(f"{path} already exists")
     data = load_company(con, company.company_id, years)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as fh:
-        fh.write("sep=,\r\n")  # so that Excel splits the columns in any locale
-        w = csv.writer(fh)
-        w.writerow(PRICE_COLUMNS)
-        for fy in data.years:
-            w.writerow([fy, data.year_end[fy].isoformat(), "", data.currency, "", "", "", ""])
-        w.writerow(["latest", "", "", data.currency, "", "", "", ""])
+    if not data.years:
+        raise LookupError(f"No stored figures for {company.name}")
+    rows = [{"fiscal_year": str(fy), "fiscal_year_end": data.year_end[fy].isoformat(),
+             "currency": data.currency} for fy in data.years]
+    write_price_rows(path, [*rows, {"fiscal_year": "latest", "currency": data.currency}])
     return path

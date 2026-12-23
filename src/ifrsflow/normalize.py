@@ -1,6 +1,6 @@
 """Turn raw source payloads into canonical annual rows.
 
-The rules are listed in the README under "Normalization rules". In short: only
+The rules are explained in docs/methodology.md. In short: only
 annual reports, flows covering 350-380 days (52/53-week years in, quarters
 bundled into 10-Ks out), balances only at year-ends of the same filing, and
 every filing keeps its own figures, so restatements exist once per filing.
@@ -11,12 +11,17 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
-from ifrsflow.models import RawFiling
-from ifrsflow.sources.esef import filed_date as esef_filed_date
-from ifrsflow.sources.esef import select_filings
+from ifrsflow.models import RawFiling, SourceDataError
+from ifrsflow.sources.esef import (
+    MAX_ANNUAL_DAYS,
+    MIN_ANNUAL_DAYS,
+    annual_reports,
+    filed_date,
+    oim_date,
+)
 
 # item -> (statement, tags in priority order)
 ITEMS: dict[str, tuple[str, list[str]]] = {
@@ -335,7 +340,6 @@ for _item, (_stmt, _tags) in ITEMS.items():
 # 10-KT (a transition report when the fiscal year changes) covers less than a year
 EDGAR_ANNUAL_FORMS = {"10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"}
 EDGAR_TAXONOMIES = ("us-gaap", "ifrs-full", "dei")
-MIN_ANNUAL_DAYS, MAX_ANNUAL_DAYS = 350, 380
 
 
 def unit_kind(unit: str) -> str | None:
@@ -398,16 +402,6 @@ def edgar_facts(payload: dict) -> list[Fact]:
     return out
 
 
-def _oim_date(stamp: str, is_end: bool) -> date:
-    """Parse an xBRL-JSON date. Ends and instants at midnight are exclusive:
-    2025-01-01T00:00:00 means the close of 2024-12-31."""
-    day, _, clock = stamp.partition("T")
-    d = date.fromisoformat(day)
-    if is_end and clock.startswith("00:00"):
-        return d - timedelta(days=1)
-    return d
-
-
 _CORE_DIMENSIONS = {"concept", "entity", "period", "unit", "language"}
 
 
@@ -426,23 +420,11 @@ def xbrl_json_facts(payload: dict, filing_id: str, filed: date,
         period = dims["period"]
         if "/" in period:
             s, e = period.split("/")
-            start, end = _oim_date(s, is_end=False), _oim_date(e, is_end=True)
+            start, end = oim_date(s, is_end=False), oim_date(e, is_end=True)
         else:
-            start, end = None, _oim_date(period, is_end=True)
+            start, end = None, oim_date(period, is_end=True)
         out.append(Fact(filing_id, form, filed, tag, start, end, float(value), unit))
     return out
-
-
-def is_annual_report(payload: dict) -> bool:
-    """filings.xbrl.org lists interim reports alongside annual ones, with nothing
-    in the metadata to tell them apart, so look for a full-year period."""
-    for fact in payload.get("facts", {}).values():
-        start, sep, end = fact.get("dimensions", {}).get("period", "").partition("/")
-        if sep:
-            days = (_oim_date(end, is_end=True) - _oim_date(start, is_end=False)).days
-            if MIN_ANNUAL_DAYS <= days <= MAX_ANNUAL_DAYS:
-                return True
-    return False
 
 
 def annual_rows(facts: list[Fact], company_id: str, source: str) -> list[dict]:
@@ -522,22 +504,18 @@ def normalize_edgar(payload: dict, company_id: str) -> list[dict]:
 
 def normalize_esef(index: dict, folder: Path, company_id: str) -> list[dict]:
     facts: list[Fact] = []
-    for f in select_filings(index["filings"]):
-        a = f["attributes"]
-        path = folder / f"{a['fxo_id']}.json"
-        if not path.exists():
-            continue
-        payload = json.loads(path.read_text())
-        if not is_annual_report(payload):
-            continue
-        facts += xbrl_json_facts(payload, f"esef:{a['fxo_id']}",
-                                 date.fromisoformat(esef_filed_date(a)))
+    for attrs, payload in annual_reports(index, folder):
+        facts += xbrl_json_facts(payload, f"esef:{attrs['fxo_id']}",
+                                 date.fromisoformat(filed_date(attrs)))
     return annual_rows(facts, company_id, "esef")
 
 
 def normalize(raw: RawFiling) -> list[dict]:
     path = Path(raw.path)
-    payload = json.loads(path.read_text())
+    try:
+        payload = json.loads(path.read_bytes())
+    except ValueError:
+        raise SourceDataError(f"{path} is damaged; run fetch again without --offline") from None
     if raw.source == "edgar":
         return normalize_edgar(payload, raw.company_id)
     if raw.source == "esef":
