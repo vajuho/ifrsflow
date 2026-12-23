@@ -92,7 +92,7 @@ def test_split_between_year_end_and_report_leaves_the_year_blank():
     rows, upd = merge(year_ends={2020: date(2020, 8, 28)}, reports={2020: REPORTS[2020]},
                       existing=[eodhd_row("2020", "480", "2020-08-28")])
     assert rows["2020"]["price"] == ""
-    assert "split" in upd.blank["2020"]
+    assert "divided by 4" in upd.blank["2020"]
 
 
 def test_years_outside_the_history_stay_blank_or_keep_the_earlier_close():
@@ -144,6 +144,10 @@ def test_exchange_rate_is_dropped_with_the_price_it_belongs_to():
     assert rows["2019"]["fx_rate"] == "0.10"   # same day and currency
     assert rows["latest"]["fx_rate"] == ""     # a new day
     assert upd.needs_fx == ["2020", "2025", "latest"]
+    # Excel with Finnish settings rewrites the date; it is still the same day
+    rows, _ = merge(existing=[eodhd_row(currency="SEK", fx_rate="0,85", retrieved="27.9.2019")],
+                    currency="SEK")
+    assert rows["2019"]["fx_rate"] == "0,85"
 
 
 def test_pence_are_converted_to_pounds(tmp_path):
@@ -155,6 +159,14 @@ def test_pence_are_converted_to_pounds(tmp_path):
     path.write_text("fiscal_year,price,currency\n2024,2550,GBp\n")
     assert load_prices(path)["2024"]["price"] == 25.5
     assert load_prices(path)["2024"]["currency"] == "GBP"
+
+
+def test_text_without_a_column_heading_is_kept(tmp_path):
+    path = tmp_path / "p.csv"
+    path.write_text("fiscal_year,price,,currency\n2015,5,my note,USD,and more\n")
+    rows, _ = merge(existing=read_price_rows(path)[0])
+    write_price_rows(path, list(rows.values()))
+    assert "my note" in path.read_text() and "and more" in path.read_text()
 
 
 def test_the_same_year_twice_is_refused(tmp_path):
@@ -215,6 +227,8 @@ def test_london_prices_need_an_explicit_currency():
     company = Company("lei:1", "Test plc", lei="1")
     with pytest.raises(PriceSourceError, match="GBX"):
         resolve_symbol(company, "GBP", None, symbol="HHH.LSE", previous=("HHH.LSE", "GBP"))
+    with pytest.raises(PriceSourceError, match="ZAC"):
+        resolve_symbol(company, "ZAR", None, previous=("III.JSE", "ZAR"))
     assert resolve_symbol(company, "GBP", None, symbol="HHH.LSE", currency="GBX") == (
         "HHH.LSE", "GBX")
 

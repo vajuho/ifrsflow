@@ -16,8 +16,9 @@ from ifrsflow.validate import implausible_dividend
 
 PER_SHARE_ITEMS = {"eps_diluted", "eps_basic", "dividends_per_share", "eps_next"}
 FIRST_REPORTED = {"eps_diluted", "eps_basic", "dividends_per_share", "shares_diluted_avg"}
-OUTFLOWS = {"capex": "Capital expenditure", "dividends_paid": "Dividends paid",
-            "share_buybacks": "Share buybacks"}
+COSTS = {"cost_of_revenue": "Cost of revenue", "interest_expense": "Interest expense",
+         "depreciation_amortization": "Depreciation and amortisation", "capex": "Capital expenditure",
+         "dividends_paid": "Dividends paid", "share_buybacks": "Share buybacks"}
 SPLIT_RATIOS = (1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50, 100)
 
 
@@ -30,6 +31,7 @@ class CompanyData:
     sources: list[tuple]
     notes: list[str] = field(default_factory=list)
     debt: dict[int, Debt] = field(default_factory=dict)  # fiscal year -> debt.evaluate()
+    us_gaap: bool = False
 
     def get(self, item: str, fy: int) -> float | None:
         return self.values.get(item, {}).get(fy)
@@ -101,7 +103,8 @@ def load_company(con: duckdb.DuckDBPyConnection, company_id: str, years: int) ->
             f"are left out, because amounts are not converted to {currency}.")
     debt_facts = _load_debt(con, company_id, data)
     data.sources = [row for _, row in sorted({**facts, **debt_facts}.items())]
-    _fill_equity(data)
+    data.us_gaap = any(row[5].startswith("us-gaap:") for row in facts.values())
+    _fill_equity(data, facts)
     _check_values(data)
     _note_sources(data, facts)
     values["split_step"] = _split_steps(data)
@@ -151,14 +154,19 @@ def _load_debt(con, company_id: str, data: CompanyData) -> dict[tuple[int, str],
             if item in DEBT_ITEMS}
 
 
-def _fill_equity(data: CompanyData) -> None:
+def _fill_equity(data: CompanyData, facts: dict) -> None:
     """Total equity and the owners' share of it, where only one of the two is tagged. They
     differ by the non-controlling interests, taken as nil when none are tagged."""
     filled = defaultdict(list)
     for fy in data.years:
         total, parent = data.get("total_equity", fy), data.get("equity_parent", fy)
         nci = data.get("noncontrolling_interests", fy) or 0.0
-        if parent is None and total is not None:
+        if nci and facts.get((fy, "total_equity"), ("",) * 6)[5] == "us-gaap:StockholdersEquity":
+            # this tag is the owners' share only
+            data.values.setdefault("equity_parent", {})[fy] = total
+            data.values["total_equity"][fy] = total + nci
+            filled["Total equity", "equity of owners of the parent plus"].append(fy)
+        elif parent is None and total is not None:
             data.values.setdefault("equity_parent", {})[fy] = total - nci
             filled["Equity of owners of the parent", "total equity less"].append(fy)
         elif total is None and parent is not None:
@@ -170,14 +178,14 @@ def _fill_equity(data: CompanyData) -> None:
 
 
 def _check_values(data: CompanyData) -> None:
-    """Correct the sign of outflows and drop dividends per share in the wrong unit."""
-    for item, label in OUTFLOWS.items():
+    """Correct the sign of costs and outflows and drop dividends per share in the wrong unit."""
+    for item, label in COSTS.items():
         by_year = data.values.get(item, {})
         negative = [fy for fy in data.years if by_year.get(fy, 0.0) < 0]
         for fy in negative:
             by_year[fy] = -by_year[fy]
         if negative:
-            data.notes.append(f"{label} is tagged as a negative outflow for {_list(negative)}; "
+            data.notes.append(f"{label} is tagged as a negative number for {_list(negative)}; "
                               "shown here as a positive one.")
     dps = data.values.get("dividends_per_share", {})
     for fy in data.years:
@@ -200,14 +208,23 @@ def _note_sources(data: CompanyData, facts: dict) -> None:
     if basic:
         data.notes.append(f"The diluted share count is not tagged for {_list(basic)}: the basic "
                           "average count is shown.")
+    for item, label, how, parts in (
+            ("gross_profit", "Gross profit", "revenue − cost of revenue",
+             ("revenue", "cost_of_revenue") if data.us_gaap else (None,)),
+            ("total_liabilities", "Total liabilities", "total liabilities and equity − equity",
+             ("total_liabilities_and_equity", "total_equity"))):
+        built = [fy for fy in data.years if data.get(item, fy) is None
+                 and all(data.get(p, fy) is not None for p in parts)]
+        if built:
+            data.notes.append(f"{label} is not tagged for {_list(built)}: calculated as {how}.")
     derived = {fy: data.get("eps_diluted", fy) for fy in data.years
                if data.get("shares_diluted_avg", fy) is None and data.get("eps_diluted", fy)}
     if derived:
         worst = max(0.005 / abs(eps) for eps in derived.values())
         data.notes.append(
             f"Share count not reported for {_list(derived)}: calculated as net income / diluted "
-            f"EPS. EPS is rounded to the cent, so the count, and market capitalisation with it, "
-            f"can be off by up to {worst:.1%}. / Osakemäärä laskettu: tilikauden tulos / "
+            f"EPS. This is the year's average, so it differs from the year-end count if shares "
+            f"were bought back or issued, and EPS rounding alone can move it by {worst:.1%}. / Osakemäärä laskettu: tilikauden tulos / "
             "laimennettu tulos per osake.")
     if not any(data.get("inventories", fy) is not None for fy in data.years):
         data.notes.append("No inventories are tagged in any year, so the quick ratio is blank. "
@@ -220,6 +237,10 @@ def split_step(eps: float, eps_next: float) -> float:
     if min(abs(eps), abs(eps_next)) < 0.03 or eps * eps_next < 0:
         return 1.0  # too coarse to tell a split from a restatement
     ratio = eps / eps_next
+    # what the unrounded figures could at least differ by; less is a restatement
+    large, small = sorted((abs(eps), abs(eps_next)), reverse=True)
+    if (large - 0.005) / (small + 0.005) < 1.4:
+        return 1.0
     fits = [r for s in SPLIT_RATIOS for r in (s, 1 / s)
             if abs(eps - r * eps_next) <= max(0.005 * (1 + r), 0.02 * abs(eps))]
     return min(fits, key=lambda r: abs(ratio / r - 1), default=1.0)

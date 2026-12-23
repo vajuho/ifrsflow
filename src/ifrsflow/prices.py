@@ -43,7 +43,12 @@ from ifrsflow.http import (
     load_env,
 )
 from ifrsflow.models import Company
-from ifrsflow.pricefile import major_currency, read_price_rows, write_price_rows
+from ifrsflow.pricefile import (
+    major_currency,
+    parse_date,
+    read_price_rows,
+    write_price_rows,
+)
 
 EODHD_API = "https://eodhd.com/api"
 OPENFIGI_SEARCH = "https://api.openfigi.com/v3/search"
@@ -81,6 +86,8 @@ HOME_EXCHANGES = {
     "NO": Exchange("NO", "OL", "NOK", None),
 }
 EXCHANGE_CURRENCY = {"US": "USD", **{x.eodhd: x.currency for x in HOME_EXCHANGES.values()}}
+# EODHD exchange -> the hundredths it quotes in
+MINOR_UNIT_EXCHANGES = {"LSE": "GBX", "JSE": "ZAC", "TA": "ILA"}
 SHARE_CLASS = re.compile(r"-([A-Z])(?: SHS)?$")  # OpenFIGI names: "VOLVO AB-B SHS"
 
 
@@ -336,7 +343,8 @@ def merge_prices(existing: list[dict], year_ends: dict[int, date], reports: dict
         prev = old.get(key, {})
         retrieved = day.isoformat() if day else ""
         # an exchange rate belongs to one price date and currency
-        same_price = (prev.get("retrieved"), prev.get("currency")) == (retrieved, currency)
+        same_price = (parse_date(prev.get("retrieved", "")), prev.get("currency")) == (
+            day, currency)
         fx = prev.get("fx_rate", "") if same_price or not prev.get("price") else ""
         if currency == reporting_currency:
             fx = ""
@@ -359,9 +367,11 @@ def merge_prices(existing: list[dict], year_ends: dict[int, date], reports: dict
             continue
         hit = close_on(closes, end)
         filed = reports.get(fy)
-        if hit and filed and split_ratio(splits, end, filed) != 1:
-            upd.blank[key] = (f"a split between the year end and the annual report ({filed}) "
-                              "puts the report's per-share figures on another basis")
+        ratio = split_ratio(splits, end, filed) if filed else 1.0
+        if hit and ratio != 1:
+            upd.blank[key] = (f"the shares were split {ratio:g} for 1 between the year end and the "
+                              f"annual report ({filed}), whose figures are per new share; type "
+                              f"in the year-end price divided by {ratio:g}")
             hit = None
         if hit:
             out.append(row(key, end.isoformat(), hit[1], hit[0]))
@@ -423,10 +433,11 @@ def resolve_symbol(company: Company, reporting_currency: str, eodhd: Eodhd,
     if not (currency or found):
         raise PriceSourceError(f"trading currency of {symbol} unknown; pass --currency "
                                "(GBX if a London price is in pence)")
-    if symbol.endswith(".LSE") and not currency and found == "GBP":
-        # the file has pounds, the exchange quotes in pence or pounds
-        raise PriceSourceError(f"pass --currency GBX or GBP for {symbol}: London quotes "
-                               "most shares in pence")
+    minor = MINOR_UNIT_EXCHANGES.get(symbol.rsplit(".", 1)[1])
+    if minor and not currency and found == major_currency(minor)[0]:
+        # the file has the converted price, so it does not tell how the exchange quotes
+        raise PriceSourceError(f"pass --currency {minor} or {found} for {symbol}: most shares "
+                               f"there are quoted in hundredths ({minor})")
     return symbol, currency or found
 
 

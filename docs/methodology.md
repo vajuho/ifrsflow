@@ -35,12 +35,19 @@ Per-share figures, share counts and debt are exceptions, explained below.
 **Filled-in values.** Only when they follow from other reported figures, always with a note
 on the Sources sheet:
 
+- *Gross profit* = revenue − cost of revenue, for companies using US GAAP. IFRS companies
+  with a comparable figure report it themselves.
+- *Total liabilities* = total liabilities and equity − equity.
+
 - *Equity of owners of the parent* = total equity − non-controlling interests, or the other
   way round, if only one is tagged.
-- *Share count* = net income / diluted EPS, if no count is tagged. EPS is rounded to the
-  cent, so for a company with a small EPS this can be off by several per cent.
+- *Share count* = net income / diluted EPS, if no count is tagged. This is the
+  year's average, so market cap is somewhat off if shares were bought back or issued during
+  the year (Ahold Delhaize 2025: about 2%). EPS is rounded to the cent, which adds an error
+  of several per cent when EPS is small.
 - *Interest expense* = all finance costs, if interest is not tagged separately. They can
-  include exchange losses.
+  include exchange losses. Companies also differ in whether interest on leases is included,
+  so compare interest coverage between companies with care.
 
 **Blank ratios.** A ratio is blank if an input is missing, or if it would divide by zero or
 by a negative number: a P/E of a loss or a return on negative equity means nothing. The
@@ -52,8 +59,9 @@ Companies tag debt in very different ways, so this is the hardest figure to get 
 rules are in [debt.py](../src/ifrsflow/debt.py):
 
 - **Interest-bearing debt** = borrowings + lease liabilities, all from one annual report.
-  Its parts are listed under it on the Balance sheet. Operating leases of US companies are
-  not included.
+  Its parts are listed under it on the Balance sheet. For US companies operating leases
+  are not included, and finance leases only if the company counts them in the debt it tags;
+  the Sources sheet notes the amount otherwise.
 - If a company tags no borrowings, its financial liabilities are used instead. KONE reports
   its loans that way.
 - **The total is left blank** when part of it seems to be missing: when debt worth more than
@@ -93,7 +101,7 @@ others.
 | Column | |
 |---|---|
 | `fiscal_year` | A year, or `latest` |
-| `price` | The closing price as traded on the fiscal year end, not adjusted for later splits |
+| `price` | The closing price as traded on the fiscal year end, not adjusted for later splits. If the shares were split between the year end and the annual report, divide it by the split ratio |
 | `currency` | For example EUR. `GBX` or `GBp` means pence and is converted to pounds |
 | `source`, `retrieved` | Where the price is from, and its date |
 | `fx_rate` | Needed if the price is in another currency than the report: the value of one unit of the price currency in the report's currency |
@@ -106,7 +114,8 @@ A file saved by Excel with Finnish settings (semicolons, decimal commas, dates s
 `EODHD_API_KEY`, and run `ifrsflow prices COMPANY`. The free plan has 20 calls a day and about
 one year of prices, so older years usually have to be typed in.
 
-- A price whose source is not EODHD counts as yours and is never changed.
+- A price whose source is not EODHD counts as yours and is never changed. If you correct a
+  price that came from EODHD, change its source too.
 - US companies are looked up by ticker. Companies in Finland, Sweden, Denmark and Norway are
   looked up by name on their home exchange with OpenFIGI. For others, or when there are
   several share classes, give the listing: `--symbol VOLV-B.ST`, and `--currency` if the
@@ -147,6 +156,10 @@ Untouched downloads are kept in `data/raw/`. After a program update, `ifrsflow f
 
 - Some reports have no publication date on filings.xbrl.org. The date they were added there
   is used, which can be much later, so `--as-of` may miss them.
+- Dividend per share is often not tagged by IFRS companies (KONE, Novo Nordisk), which
+  leaves the dividend yield blank.
+- Revenue is what the company tags as revenue. Equinor puts the tag on "total revenues and
+  other income", which is 1% more than its revenues.
 - Only headline cash flow items are included: operating cash flow, capital expenditure,
   dividends and share buybacks.
 - If a company stops tagging an item, it is blank from then on. Apple has not tagged

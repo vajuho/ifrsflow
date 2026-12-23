@@ -75,8 +75,8 @@ def test_comparative_flag(edgar_payload):
     flags = dict(con.execute(
         "SELECT filing_id, is_comparative FROM financials_versions "
         "WHERE item = 'revenue' AND period_end = DATE '2023-12-31'").fetchall())
-    assert flags == {"edgar:0000000001-24-000001": False,
-                     "edgar:0000000001-25-000001": True}
+    assert flags == {"edgar:1:0000000001-24-000001": False,
+                     "edgar:1:0000000001-25-000001": True}
     assert con.execute("SELECT period_end FROM filings ORDER BY 1").fetchall() == [
         (date(2023, 12, 31),), (date(2024, 12, 31),)]
 
@@ -124,3 +124,13 @@ def test_latest_cash_ignores_restricted_cash_from_later_filing():
     as_of = con.execute("SELECT value FROM financials_as_of(DATE '2023-01-01') "
                         "WHERE item = 'cash' AND period_end = DATE '2020-09-26'").fetchone()
     assert as_of == (38016,)
+
+
+def test_two_companies_can_file_one_report_together(edgar_payload):
+    con = init_db(":memory:")
+    for cik in (1, 2):  # a parent and its subsidiary, with the same accession numbers
+        company = Company(f"cik:{cik}", f"Test {cik}", cik=str(cik))
+        upsert_company(con, company)
+        upsert_rows(con, normalize_edgar({**edgar_payload, "cik": cik}, company.company_id))
+    counts = con.execute("SELECT count(*) FROM financials_latest GROUP BY company_id").fetchall()
+    assert len(counts) == 2 and counts[0] == counts[1]

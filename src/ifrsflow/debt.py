@@ -21,7 +21,8 @@ DEBT_ITEMS = (
     *(f"{kind}_{side}" for kind in KINDS for side in ("noncurrent", "current")),
     "fin_liab_noncurrent", "fin_liab_current",
     "other_fin_liab_noncurrent", "other_fin_liab_current",
-    "lease_noncurrent", "lease_current", "lease_total", "debt_other_tags",
+    "lease_noncurrent", "lease_current", "lease_total",
+    "finance_lease_noncurrent", "finance_lease_current", "debt_other_tags",
 )
 # Unmapped debt above this share of the recognised debt makes the total incomplete.
 MATERIAL = 0.05
@@ -127,12 +128,21 @@ def _evaluate(x, items, notes_tagged, current_liabilities) -> Debt:
     components = {**borrowings, **leases}
     if "debt_other_tags" in x:
         value, tag = items["debt_other_tags"]
-        if abs(value) > MATERIAL * abs(sum(components.values())):
+        total = abs(sum(components.values()))
+        # in SEC filings one kind of debt is usually a part of the total long-term debt
+        included = us_gaap and noncurrent and abs(value) <= total * (1 + MATERIAL)
+        if abs(value) > MATERIAL * total and not included:
             raise _Unknown(f"debt is tagged with a tag that is not mapped ({tag})")
-        notes.append(f"Not counted as debt: {value / 1e6:,.1f} million tagged {tag}.")
+        if not included:
+            notes.append(f"Not counted as debt: {value / 1e6:,.1f} million tagged {tag}.")
     current_sum = sum(current.values()) + leases.get("lease_current", 0.0)
     if current_liabilities and current_sum > current_liabilities * (1 + ROUNDING):
         raise _Unknown("the tagged current debt exceeds the current liabilities")
+
+    finance_leases = sum(x.get(f"finance_lease_{side}", 0) for side in ("noncurrent", "current"))
+    if finance_leases:
+        notes.append(f"Finance leases of {finance_leases / 1e6:,.1f} million are not added, because "
+                     "US companies may already include them in the debt they tag.")
 
     if not borrowings:
         return Debt(LEASES_ONLY, components, notes=[*notes, "Only lease liabilities are tagged."])

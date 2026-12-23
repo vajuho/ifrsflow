@@ -15,6 +15,7 @@ from xlsxwriter.exceptions import XlsxWriterException
 
 from ifrsflow.company_data import load_company
 from ifrsflow.excel import export_company
+from ifrsflow.files import read_text
 from ifrsflow.http import ConfigError
 from ifrsflow.models import Company, SourceDataError
 from ifrsflow.normalize import COMPANY_DEBT
@@ -43,7 +44,7 @@ EXPECTED_ERRORS = (CompanyNotFoundError, LookupError, OSError, ConfigError, Sour
 def _queries(args) -> list[str]:
     queries = list(args.query)
     if args.file:
-        for line in Path(args.file).read_text(encoding="utf-8-sig").splitlines():
+        for line in read_text(args.file).splitlines():
             line = line.split("#", 1)[0].strip()
             if line:
                 queries.append(line)
@@ -95,12 +96,13 @@ def cmd_show(args) -> int:
                             [company.company_id]).fetchone()[0]
         raise LookupError(f"{company.name} had no stored filing by {args.as_of}; the first one "
                           f"is from {first}")
+    currency = max(rows, key=lambda r: r[2])[4]  # amounts in an earlier currency are left out
+    rows = [r for r in rows if r[4] == currency]
     years = sorted({r[2] for r in rows})[-args.years:]
     table: dict[tuple[str, str], dict[int, float]] = {}
     for statement, item, fy, value, _ in rows:  # the latest period end of a year is last
         table.setdefault((statement, item), {})[fy] = value
-    print(f"{company.name} ({company.company_id}), millions "
-          f"{', '.join(sorted({r[4] for r in rows}))}"
+    print(f"{company.name} ({company.company_id}), millions {currency}"
           + (f", as filed by {args.as_of}" if args.as_of else ""))
     width = max(len(item) for _, item in table)
     current = None

@@ -191,6 +191,8 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
     "lease_noncurrent": ("balance", ["ifrs-full:NoncurrentLeaseLiabilities"]),
     "lease_current": ("balance", ["ifrs-full:CurrentLeaseLiabilities"]),
     "lease_total": ("balance", ["ifrs-full:LeaseLiabilities"]),
+    "finance_lease_noncurrent": ("balance", ["us-gaap:FinanceLeaseLiabilityNoncurrent"]),
+    "finance_lease_current": ("balance", ["us-gaap:FinanceLeaseLiabilityCurrent"]),
     # Some filers (KONE, Kemira) tag their loans only as financial liabilities.
     "fin_liab_noncurrent": ("balance", [
         "ifrs-full:NoncurrentFinancialLiabilities",
@@ -300,10 +302,29 @@ def is_company_specific(tag: str) -> bool:
     return ":" in tag and not tag.startswith(STANDARD_PREFIXES)
 
 
+# For SEC filings, which tag the notes too, only the tags that can be balance sheet lines
+# are looked at: most debt tags in the notes are fair values, limits or single loans.
+US_DEBT_LINES = {f"us-gaap:{tag}" for tag in (
+    "SeniorLongTermNotes", "SeniorNotes", "SeniorNotesCurrent", "SecuredDebt",
+    "SecuredLongTermDebt", "SecuredDebtCurrent", "UnsecuredDebt", "UnsecuredLongTermDebt",
+    "UnsecuredDebtCurrent", "ConvertibleDebt", "ConvertibleDebtNoncurrent",
+    "ConvertibleDebtCurrent", "ConvertibleNotesPayable", "ConvertibleNotesPayableCurrent",
+    "ConvertibleLongTermNotesPayable", "SubordinatedDebt", "SubordinatedLongTermDebt",
+    "JuniorSubordinatedNotes", "NotesPayable", "NotesPayableCurrent", "LongTermNotesPayable",
+    "LongTermNotesAndLoans", "NotesAndLoansPayable", "NotesAndLoansPayableCurrent",
+    "LoansPayable", "LoansPayableCurrent", "LongTermLoansPayable", "LongTermLoansFromBank",
+    "LongTermLineOfCredit", "LinesOfCreditCurrent", "LineOfCredit", "OtherLongTermDebt",
+    "OtherLongTermDebtNoncurrent", "OtherLongTermDebtCurrent", "ShortTermBankLoansAndNotesPayable",
+    "OtherLoansPayable", "OtherLoansPayableLongTerm", "DebtLongtermAndShorttermCombinedAmount",
+)}
+
+
 def is_other_debt_tag(tag: str) -> bool:
     """A borrowing-type tag that no item uses."""
     if ":" not in tag or tag.startswith("dei:") or TAG_TO_ITEMS.get(tag):
         return False
+    if tag.startswith("us-gaap:"):
+        return tag in US_DEBT_LINES
     local = tag.split(":", 1)[1]
     return bool(_DEBT_WORDS.search(local)) and not _NOT_DEBT.search(local)
 
@@ -381,7 +402,7 @@ def edgar_facts(payload: dict) -> list[Fact]:
     for taxonomy in EDGAR_TAXONOMIES:
         for tag, body in payload.get("facts", {}).get(taxonomy, {}).items():
             qtag = f"{taxonomy}:{tag}"
-            if qtag not in TAG_TO_ITEMS:
+            if not _items_for(qtag):
                 continue
             for unit, entries in body.get("units", {}).items():
                 if unit_kind(unit) is None:
@@ -390,7 +411,8 @@ def edgar_facts(payload: dict) -> list[Fact]:
                     if e.get("form") not in EDGAR_ANNUAL_FORMS or e.get("val") is None:
                         continue
                     out.append(Fact(
-                        filing_id=f"edgar:{e['accn']}",
+                        # a parent and its subsidiary can file one report together
+                        filing_id=f"edgar:{payload['cik']}:{e['accn']}",
                         form=e["form"],
                         filed_date=date.fromisoformat(e["filed"]),
                         tag=qtag,

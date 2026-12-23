@@ -1,18 +1,19 @@
 import re
 import zipfile
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 from conftest import edgar_fact
 from openpyxl import load_workbook
 
-from ifrsflow.company_data import split_step
-from ifrsflow.excel import export_company
+from ifrsflow.company_data import load_company, split_step
+from ifrsflow.excel import _missing_inputs, export_company
 from ifrsflow.models import Company
-from ifrsflow.normalize import normalize_edgar
+from ifrsflow.normalize import annual_rows, normalize_edgar, xbrl_json_facts
 from ifrsflow.pricefile import PriceFileError, load_prices, write_price_template
+from ifrsflow.ratios import RATIO_LIST, VALUATION_LIST
 from ifrsflow.storage import init_db, upsert_company, upsert_rows
-from ifrsflow.workbook import SHEETS
+from ifrsflow.workbook import SHEETS, Book
 from ifrsflow.xlformula import Evaluator, XLError
 
 A23, A24 = "0000000001-24-000001", "0000000001-25-000001"
@@ -443,6 +444,7 @@ def test_shareholder_yield_needs_dividends(export):
 @pytest.mark.parametrize(("eps", "after", "expected"), [
     (4.0, 1.003, 4), (1.05, 0.11, 10), (0.17, 0.04, 4), (0.40, 4.0, 1 / 10),
     (4.0, 3.6, 1), (0.02, 0.01, 1), (2.0, -1.0, 1), (12.97, 3.28, 4),
+    (0.05, 0.04, 1), (3.0, 2.0, 1.5),
 ])
 def test_split_step(eps, after, expected):
     assert split_step(eps, after) == pytest.approx(expected)
@@ -470,9 +472,9 @@ def test_missing_inputs_follow_the_data(export):
     _, values = export(prices, DepreciationDepletionAndAmortization=None,
                        eps=flow(4.0, -1.0, restated23=1.0))
     fy23, fy24, latest = missing_row(values)
-    assert fy23 == "no EBITDA: depreciation and amortisation not reported (EV/EBITDA)"
+    assert fy23 == "no EBITDA: depreciation and amortisation not tagged in a known way (EV/EBITDA)"
     assert fy24 == ("no FX rate for the EUR price; EPS ≤ 0 (P/E left blank); no EBITDA: "
-                    "depreciation and amortisation not reported (EV/EBITDA)")
+                    "depreciation and amortisation not tagged in a known way (EV/EBITDA)")
     assert latest.startswith("EPS ≤ 0")
 
 
@@ -523,3 +525,120 @@ def test_charts_with_missing_parts_are_left_out(export):
     complete = len(wb["Summary"]._charts)
     wb, _ = export(AssetsCurrent=None)  # as in a bank's balance sheet
     assert len(wb["Summary"]._charts) == complete - 1
+
+
+PRICED = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
+
+
+def test_every_ratio_by_hand(export):
+    """2024 figures of `payload`, worked out by hand. Debt 550 + 60 + 25 = 635, net debt
+    635 - 150 = 485, EBITDA 260 + 50 = 310, FCF 280 - 80 = 200, market cap 25 x 160 = 4,000,
+    EV 4,000 + 485 = 4,485. In 2023: EBITDA 240, debt 570."""
+    _, values = export(PRICED, shares=flow(37.5, 160))
+    r, v = rows(values["Ratios"]), rows(values["Valuation"])
+    expected = {
+        "Gross margin": 500 / 1200, "EBITDA margin": 310 / 1200, "Operating margin": 260 / 1200,
+        "Net margin": 200 / 1200, "Return on equity (ROE)": 200 / 900,
+        "Return on assets (ROA)": 200 / 2200,
+        "Return on investment (ROI)": (248 + 12) / ((1000 + 635 + 800 + 570) / 2),
+        "Current ratio": 500 / 400, "Quick ratio": 410 / 400, "Equity ratio": 1000 / 2400,
+        "Debt ratio": 1400 / 2400, "Liabilities to equity": 1.4, "Net gearing": 0.485,
+        "Net gearing, adjusted net debt": 0.485, "Revenue growth": 0.2,
+        "EBITDA growth": 310 / 240 - 1, "Net income growth": 200 / 150 - 1,
+        "Total assets growth": 0.2,
+    }
+    valuation = {
+        "Share price (FY end)": 25, "Market capitalisation": 4000 / 1e6, "Net debt": 485 / 1e6,
+        "Enterprise value (EV)": 4485 / 1e6, "Diluted EPS": 1.25, "P/E": 20, "P/B": 4,
+        "P/S": 4000 / 1200, "EV/EBITDA": 4485 / 310, "EV/EBIT": 4485 / 260,
+        "EV/Sales": 4485 / 1200, "Earnings yield": 0.05, "Dividend yield": 0.01,
+        "Payout ratio": 0.2, "FCF yield": 0.05, "Shareholder yield": 0.025,
+        "Cash conversion": 1.0, "Interest coverage": 260 / 12, "Net debt / EBITDA": 485 / 310,
+        "EPS growth": 0.25, "DPS growth": 0.25,  # 4:1 split: 4.00 -> 1.00 and 0.80 -> 0.20
+    }
+    for table, wanted in ((r, expected), (v, valuation)):
+        for name, value in wanted.items():
+            assert table[name][3].value == pytest.approx(value), name
+    # nothing is left out of this test but the five-year figures, tested below
+    tested = {*expected, *valuation, "EPS CAGR (5 years)", "PEG"}
+    assert {ratio.en for ratio in [*RATIO_LIST, *VALUATION_LIST]} == tested
+
+
+def test_five_year_growth_and_peg(tmp_path):
+    eps = dict(zip(range(2019, 2025), (1.0, 1.1, 0.9, 1.5, 2.0, 2.49)))
+    facts = {"Revenues": ("USD", dict.fromkeys(eps, 100)), "EarningsPerShareDiluted":
+             ("USD/shares", eps)}
+    payload_ = {"cik": 1, "facts": {"us-gaap": {tag: {"units": {unit: [
+        edgar_fact(v, f"{y}-12-31", f"0000000001-{y - 1999}-000001", f"{y + 1}-02-01",
+                   start=f"{y}-01-01") for y, v in years.items()]}}
+        for tag, (unit, years) in facts.items()}}}
+    con, company = init_db(":memory:"), Company("cik:1", "Test", cik="1")
+    upsert_company(con, company)
+    upsert_rows(con, normalize_edgar(payload_, "cik:1"))
+    (tmp_path / "p.csv").write_text(PRICED)
+    path = export_company(con, company, tmp_path / "t.xlsx", prices_csv=tmp_path / "p.csv")
+    v = rows(load_workbook(path, data_only=True)["Valuation"])
+    growth = 2.49 ** (1 / 5) - 1  # about 20% a year
+    assert v["EPS CAGR (5 years)"][7].value == pytest.approx(growth)
+    assert v["PEG"][7].value == pytest.approx(25 / 2.49 / (growth * 100))
+    assert v["EPS CAGR (5 years)"][6].value in ("", None)  # 2023: only five years
+
+
+def test_split_without_exchange_rate_is_blank(export):
+    # `ifrsflow prices` writes such a row, and it used to stop the export
+    header = "fiscal_year,price,currency,source,retrieved,fx_rate,split_since_report\n"
+    _, values = export(header + "latest,10,EUR,test,2025-03-01,,4\n")
+    assert rows(values["Market data"])["Latest"][7].value in ("", None)
+    _, values = export(header + "latest,10,EUR,test,2025-03-01,1.1,4\n")
+    assert rows(values["Market data"])["Latest"][7].value == pytest.approx(44)
+
+
+def test_pence_typed_into_the_workbook_are_not_pounds():
+    cells = {("S", 1, 1): "GBp"}
+    result = Evaluator(lambda *a: cells.get(a)).evaluate('=IF(EXACT(A1,"GBP"),1,0)', "S")
+    assert result == 0  # Excel's = would ignore the case
+
+
+def test_costs_tagged_as_negative(export):
+    _, values = export(CostOfRevenue=flow(-600, -700),
+                       DepreciationDepletionAndAmortization=flow(-40, -50))
+    r = rows(values["Ratios"])
+    assert r["Gross margin"][3].value == pytest.approx(500 / 1200)
+    assert r["EBITDA margin"][3].value == pytest.approx(310 / 1200)
+
+
+def test_total_equity_includes_the_minority(export):
+    _, values = export(MinorityInterest=balance(100, 200), Liabilities=None)
+    bal = rows(values["Balance sheet"])
+    assert bal["Total equity (incl. NCI)"][3].value == pytest.approx(1200 / 1e6)
+    assert bal["Equity, owners of parent"][3].value == pytest.approx(1000 / 1e6)
+    assert bal["Total liabilities"][3].value == pytest.approx(1200 / 1e6)
+
+
+def test_long_text_in_a_formula_is_shortened(export):
+    # Excel refuses a file with more than 255 characters of text in one formula constant
+    tag = "x:Noncurrent" + "Very" * 60 + "LongDebtTag"
+    export()
+    data = load_company(export.con, "cik:1", 10)
+    data.debt[2024].problem = f"debt is tagged with a tag that is not mapped ({tag})"
+    book = Book.__new__(Book)
+    book.rows = {s: {} for s in SHEETS}
+    book.rows["Market data"]["2024"] = 6
+    ctx = type("C", (), {"r": staticmethod(lambda key: "A1")})
+    formula = _missing_inputs(book, data, ctx, "2024", 2024)
+    assert max(len(text) for text in re.findall(r'"([^"]*)"', formula)) <= 255
+
+
+def test_gross_profit_is_not_built_for_ifrs(tmp_path, xbrl_json_payload):
+    # Equinor's cost of sales is purchases only: revenue less that is no gross profit
+    period = xbrl_json_payload["facts"]["f1"]["dimensions"]
+    xbrl_json_payload["facts"]["c"] = {"value": "900", "dimensions": {
+        **period, "concept": "ifrs-full:CostOfSales"}}
+    con, company = init_db(":memory:"), Company("lei:X", "Euro Oyj", lei="X")
+    upsert_company(con, company)
+    upsert_rows(con, annual_rows(xbrl_json_facts(xbrl_json_payload, "esef:x", date(2025, 3, 1)),
+                                 "lei:X", "esef"))
+    path = export_company(con, company, tmp_path / "x.xlsx")
+    income = rows(load_workbook(path, data_only=True)["Income statement"])
+    assert income["Cost of revenue"][-1].value == pytest.approx(900 / 1e6)
+    assert income["Gross profit"][-1].value in ("", None)

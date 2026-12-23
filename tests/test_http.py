@@ -67,6 +67,9 @@ def test_sec_contact_must_be_set(no_env, monkeypatch):
     monkeypatch.setenv("SEC_USER_AGENT", "Your Name your.email@example.com")
     with pytest.raises(ConfigError, match="example value"):
         sec_user_agent()
+    monkeypatch.setenv("SEC_USER_AGENT", "Łukasz l@l.test")
+    with pytest.raises(ConfigError, match="a-z"):
+        sec_user_agent()
 
 
 def test_a_download_cut_off_midway_is_tried_again(no_env):

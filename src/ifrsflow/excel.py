@@ -196,6 +196,10 @@ def _statement_formulas(book: Book, data: CompanyData) -> dict:
     def gross_profit(j):
         if data.years[j] in data.values.get("gross_profit", {}):
             return None
+        if not data.us_gaap:
+            # IFRS companies with a real gross profit report it. Equinor's "cost of sales"
+            # is purchases only, and its other costs are on separate lines.
+            return '""', [], '""'
         return (f"{r('revenue', j)}-{r('cost_of_revenue', j)}",
                 [r("revenue", j), r("cost_of_revenue", j)], '""')
 
@@ -359,11 +363,13 @@ def _market_data(book: Book, data: CompanyData, prices: dict) -> None:
         book.put(s, r, 7, p.get("fx_rate"), font_color=INPUT_BLUE, num_format="0.0000",
                  align="right")
         price, currency, fx, split = f"C{r}", f"D{r}", f"G{r}", f"I{r}"
-        converted = f'IF({currency}="{ccy}",{price},IF(COUNT({fx})<1,"",{price}*{fx}))'
+        amount = price
         if is_latest:  # a price after a split, put back on the last report's share basis
             book.put(s, r, 9, p.get("split"), font_color=INPUT_BLUE, num_format="0.##",
                      align="right")
-            converted = f'IF(COUNT({split})=1,{converted}*{split},{converted})'
+            amount = f"{price}*IF(COUNT({split})=1,{split},1)"
+        # EXACT, because = would take GBp (pence) for GBP
+        converted = f'IF(EXACT({currency},"{ccy}"),{amount},IF(COUNT({fx})<1,"",{amount}*{fx}))'
         book.put(s, r, 8, f'=IF(COUNT({price})<1,"",{converted})', num_format=PER_SHARE,
                  align="right")
     _row_lines(book, s, 5, 4 + len(keys), 9)
@@ -374,6 +380,13 @@ def _market_data(book: Book, data: CompanyData, prices: dict) -> None:
             "splitillä oikaistua."),
             (f"A price in another currency than {ccy} needs the FX rate (1 unit of the price "
              f"currency in {ccy})."),
+            ("If the shares were split between the fiscal year end and the annual report, divide "
+             "the year-end price by the split ratio, because the report's figures are per new "
+             "share. / Jos osake splitattiin tilinpäätöspäivän ja raportin välissä, jaa kurssi "
+             "split-suhteella."),
+            ("Prices typed here are lost when the workbook is made again: keep them in the "
+             "prices file. / Säilytä kurssit prices-tiedostossa; tähän kirjoitetut katoavat, "
+             "kun työkirja tehdään uudelleen."),
             ("Latest row: if the shares were split after the last annual report, enter the "
             "split (e.g. 10 for 10:1) under 'Split since last report'.")]):
         book.put(s, last + i, 1, note, italic=True, font_color=GREY, font_size=9)
@@ -618,8 +631,10 @@ def _missing_inputs(book: Book, data: CompanyData, ctx: Ctx, price_key: str, fy:
 
     debt = data.debt.get(fy)
     no_debt = (debt.problem if debt else None) or "none tagged"
+    if len(no_debt) > 180:  # Excel allows 255 characters of text in a formula
+        no_debt = f"{no_debt[:177]}..."
     basic = data.get("eps_basic", fy)
-    only_basic = f"; only basic EPS is reported, {basic:.2f}" if basic is not None else ""
+    only_basic = f"; only basic EPS is tagged, {basic:.2f}" if basic is not None else ""
     eps, ebitda = ctx.r("eps_diluted"), ctx.r("ebitda")
     parts = [
         (f'IF(COUNT({price})<1,"; no {when} share price",'
@@ -631,7 +646,7 @@ def _missing_inputs(book: Book, data: CompanyData, ctx: Ctx, price_key: str, fy:
         f'IF({blank("interest_bearing_debt")},"; no interest-bearing debt (net debt, EV): {no_debt}","")',
         f'IF({blank("cash")},"; no cash figure (net debt, EV)","")',
         (f'IF({blank("ebitda")},"; no EBITDA: "&IF({blank("operating_income")},'
-        f'"operating income","depreciation and amortisation")&" not reported (EV/EBITDA)",'
+        f'"operating income","depreciation and amortisation")&" not tagged in a known way (EV/EBITDA)",'
         f'IF({ebitda}<=0,"; EBITDA ≤ 0 (EV/EBITDA left blank)",""))'),
         f'IF({blank("dividends_per_share")},"; no dividend per share (dividend yield)","")',
         (f'IF({blank("equity_parent")},"; no equity of owners of parent (P/B)",'

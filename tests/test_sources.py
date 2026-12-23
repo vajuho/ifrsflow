@@ -107,7 +107,7 @@ def test_ingest_end_to_end(tmp_path, edgar_payload):
     assert con.execute("SELECT count(*) FROM financials").fetchone()[0] == res.rows
     # the fixture's 2023 10-K only reports revenue
     assert [(f["check_name"], f["filing_id"]) for f in res.failures] == [
-        ("has_total_assets", "edgar:0000000001-24-000001")]
+        ("has_total_assets", "edgar:1:0000000001-24-000001")]
     latest = con.execute("SELECT max(period_end) FROM financials_latest").fetchone()[0]
     assert latest == date(2024, 12, 31)
 

@@ -89,7 +89,7 @@ ifrsflow excel DK0062498333            # ISIN (Novo Nordisk); not all are known
 | Command | What it does |
 |---|---|
 | `ifrsflow excel COMPANY` | Writes the workbook. `--refresh` downloads new reports first, `--years 5` limits the years |
-| `ifrsflow prices COMPANY` | Fills the prices file from EODHD. Prices you typed are never changed |
+| `ifrsflow prices COMPANY` | Fills the prices file from EODHD. Prices you typed are not changed, if their source is not EODHD |
 | `ifrsflow show COMPANY` | Prints the stored figures. `--as-of 2024-01-01` shows what was known on that day |
 | `ifrsflow fetch COMPANY ...` | Only downloads and stores. `--file companies.txt` reads a list |
 | `ifrsflow update-tickers` | Downloads SEC's list of tickers again |
@@ -105,7 +105,7 @@ Add `--help` to any command for its options.
 | Ratios | Profitability, liquidity, leverage and growth |
 | Valuation | P/E, P/B, EV/EBITDA, yields and more, per year and at the latest price |
 | Ratio definitions | The formula and meaning of each ratio |
-| Market data | Share prices and exchange rates (you can type them here too) |
+| Market data | Share prices and exchange rates. Typing one here works at once, but is lost when the workbook is made again |
 | Sources | Report, tag and filing date of each figure, and notes |
 
 ## Good to know

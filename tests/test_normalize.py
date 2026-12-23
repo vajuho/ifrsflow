@@ -37,8 +37,8 @@ def test_edgar_restatement_kept_as_separate_versions(edgar_payload):
     rows = normalize_edgar(edgar_payload, "cik:1")
     versions = _by(rows, item="revenue", period_end=date(2023, 12, 31))
     assert {(r["filing_id"], r["value"], r["filed_date"]) for r in versions} == {
-        ("edgar:0000000001-24-000001", 1000, date(2024, 2, 15)),
-        ("edgar:0000000001-25-000001", 1050, date(2025, 2, 14)),
+        ("edgar:1:0000000001-24-000001", 1000, date(2024, 2, 15)),
+        ("edgar:1:0000000001-25-000001", 1050, date(2025, 2, 14)),
     }
 
 
@@ -59,7 +59,7 @@ def test_one_tag_feeds_several_items(edgar_payload):
 
 def test_filing_period_end_and_fiscal_year(edgar_payload):
     rows = normalize_edgar(edgar_payload, "cik:1")
-    r = _by(rows, filing_id="edgar:0000000001-25-000001")[0]
+    r = _by(rows, filing_id="edgar:1:0000000001-25-000001")[0]
     assert r["filing_period_end"] == date(2024, 12, 31)
     assert fiscal_year(date(2025, 1, 3)) == 2024   # 53-week year
     assert fiscal_year(date(2025, 1, 31)) == 2025  # January fiscal year-end

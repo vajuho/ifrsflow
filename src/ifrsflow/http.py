@@ -40,6 +40,8 @@ def sec_user_agent() -> str:
             f"SEC_USER_AGENT {problem}. SEC asks automated clients for a name and email: "
             "copy .env.example to .env and put yours in it. European companies can be "
             "fetched without it.")
+    if not ua.isascii():
+        raise ConfigError("SEC_USER_AGENT may only have the letters a-z (write Lukasz, not Łukasz)")
     return ua
 
 

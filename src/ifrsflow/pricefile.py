@@ -14,7 +14,7 @@ from pathlib import Path
 import duckdb
 
 from ifrsflow.company_data import load_company
-from ifrsflow.files import write_file
+from ifrsflow.files import read_text, write_file
 from ifrsflow.models import Company
 
 PRICE_COLUMNS = ["fiscal_year", "fiscal_year_end", "price", "currency", "source", "retrieved",
@@ -56,28 +56,28 @@ def parse_date(text: str) -> date | None:
 
 def read_price_rows(path: Path) -> tuple[list[dict[str, str]], str]:
     """The file's rows as text, checked, and the delimiter it uses."""
-    raw = Path(path).read_bytes()
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = raw.decode("cp1252", errors="replace")
-    lines = text.splitlines()
+    lines = read_text(path).splitlines()
     first = 1
     if lines and lines[0].lower().startswith("sep="):  # tells Excel the separator
         lines, first = lines[1:], 2
     header = lines[0] if lines else ""
     delimiter = ";" if header.count(";") > header.count(",") else ","
-    reader = csv.DictReader(lines, delimiter=delimiter)
-    missing = {"fiscal_year", "price"} - {(f or "").strip() for f in reader.fieldnames or []}
+    # text the user wrote in a column without a heading must survive too
+    names = [name.strip() or f"column {i}"
+             for i, name in enumerate(next(csv.reader([header], delimiter=delimiter), []), 1)]
+    width = max((len(r) for r in csv.reader(lines[1:], delimiter=delimiter)), default=0)
+    names += [f"column {i}" for i in range(len(names) + 1, width + 1)]
+    reader = csv.DictReader(lines[1:], fieldnames=names, delimiter=delimiter)
+    missing = {"fiscal_year", "price"} - set(names)
     if missing:
         raise PriceFileError(f"{path}: missing column(s) {', '.join(sorted(missing))}; "
                              "expected fiscal_year,price,currency,source,retrieved")
     rows, seen = [], set()
     for record in reader:
-        row = {k.strip(): (v or "").strip() for k, v in record.items() if k and k.strip()}
+        row = {(k or "").strip(): (v or "").strip() for k, v in record.items()}
         if not any(row.values()):
             continue
-        where = f"{path}, line {first + reader.line_num - 1}"
+        where = f"{path}, line {first + reader.line_num}"
         key = row["fiscal_year"] = row["fiscal_year"].lower()
         if key != "latest" and not key.isdigit():
             raise PriceFileError(f"{where}: fiscal_year must be a year or 'latest', not {key!r}")
@@ -123,11 +123,12 @@ def load_prices(path: Path | None) -> dict[str, dict]:
 
 def write_price_rows(path: Path, rows: list[dict], delimiter: str = ",") -> None:
     """Write the file, with any columns the user added."""
-    extra = dict.fromkeys(k for row in rows for k in row if k not in PRICE_COLUMNS)
+    extra = dict.fromkeys(k for row in rows for k, v in row.items()
+                          if k not in PRICE_COLUMNS and (v or not k.startswith("column ")))
     buf = io.StringIO()
     buf.write(f"sep={delimiter}\r\n")  # so that Excel splits the columns in any locale
     writer = csv.DictWriter(buf, fieldnames=[*PRICE_COLUMNS, *extra], delimiter=delimiter,
-                            restval="")
+                            restval="", extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
     write_file(path, buf.getvalue().encode("utf-8"))

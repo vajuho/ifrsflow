@@ -242,3 +242,18 @@ def test_years_with_only_part_of_the_debt_are_dropped():
 
 def test_nothing_tagged():
     assert debt(cash=5) is None
+
+
+def test_unmapped_debt_of_us_companies():
+    notes = (5_000, "us-gaap:SeniorLongTermNotes")
+    assert debt(us=True, short_term_borrowings=100, debt_other_tags=notes).status == INCOMPLETE
+    assert debt(us=True, debt_noncurrent=500, debt_other_tags=notes).status == INCOMPLETE
+    # a part of the total, as usual in the notes to the accounts
+    d = debt(us=True, debt_noncurrent=6_000, debt_current=100, debt_other_tags=notes)
+    assert total(d) == 6_100 and d.notes == []
+
+
+def test_us_finance_leases_are_noted():
+    d = debt(us=True, debt_noncurrent=500e6, debt_current=1e6, finance_lease_noncurrent=40e6)
+    assert total(d) == 501e6
+    assert "Finance leases of 40.0 million are not added" in d.notes[0]

@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS companies (
 );
 
 CREATE TABLE IF NOT EXISTS filings (
-    filing_id VARCHAR PRIMARY KEY,  -- 'edgar:<accession>' | 'esef:<fxo_id>'
+    filing_id VARCHAR PRIMARY KEY,  -- 'edgar:<cik>:<accession>' | 'esef:<fxo_id>'
     company_id VARCHAR NOT NULL REFERENCES companies(company_id),
     source VARCHAR NOT NULL,
     form VARCHAR,

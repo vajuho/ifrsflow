@@ -242,6 +242,7 @@ FUNCTIONS: dict[str, Callable] = {
     "ABS": lambda x: abs(_num(x)),
     "ROUND": _round,
     "N": _n,
+    "EXACT": lambda a, b: _text(a) == _text(b),
     "TEXT": _text_fn,
     "MID": lambda t, start, n: _text(t)[int(_num(start)) - 1:int(_num(start)) - 1 + int(_num(n))],
     "AND": lambda *a: all(_num(v) != 0 for v in _flatten(a) if v is not None),
