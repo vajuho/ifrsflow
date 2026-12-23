@@ -504,9 +504,10 @@ def normalize_edgar(payload: dict, company_id: str) -> list[dict]:
 
 def normalize_esef(index: dict, folder: Path, company_id: str) -> list[dict]:
     facts: list[Fact] = []
-    for attrs, payload in annual_reports(index, folder):
-        facts += xbrl_json_facts(payload, f"esef:{attrs['fxo_id']}",
-                                 date.fromisoformat(filed_date(attrs)))
+    for year_end, attrs, payload in annual_reports(index, folder):
+        found = xbrl_json_facts(payload, f"esef:{attrs['fxo_id']}",
+                                date.fromisoformat(filed_date(attrs)))
+        facts += [f for f in found if f.end <= year_end]  # a later date is a mistake
     return annual_rows(facts, company_id, "esef")
 
 

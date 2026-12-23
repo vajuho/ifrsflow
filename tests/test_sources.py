@@ -150,11 +150,20 @@ def test_annual_period():
     assert annual_period(_report(2024)) == date(2024, 12, 31)
     assert annual_period(_report(2024, months=6)) is None
     assert annual_period(_report(2024, months=6, twelve_month_facts=0)) is None
+    # Carlsberg's half-year reports show the whole previous year
+    half_year = _report(2025, months=6, twelve_month_facts=0)
+    half_year["facts"] |= {f"p{k}": v for k, v in _report(2024)["facts"].items()}
+    assert annual_period(half_year) is None
 
 
 def test_the_period_is_read_from_the_report(tmp_path):
     # Grieg Seafood: the report for 2024 is listed under 2025, before the one for 2025.
     # The first filing listed under 2023 is an interim report.
+    # The 2024 report also has one fact with a wrong date in 2025.
+    g0 = _report(2024)
+    g0["facts"] |= {f"n{i}": {**f, "dimensions": {**f["dimensions"], "concept": f"x:N{i}"}}
+                    for i in range(20) for f in [g0["facts"]["a0"]]}
+    g0["facts"]["stray"] = _report(2025)["facts"]["a0"]
     http = FakeHttp({
         LISTING: {"data": [
             _filing("G-0", "2025-12-31", "2025-04-28 08:00:00", json_url="/g0.json"),
@@ -163,7 +172,7 @@ def test_the_period_is_read_from_the_report(tmp_path):
             _filing("H-1", "2023-12-31", "2024-03-30 08:00:00", json_url="/h1.json"),
             _filing("H-2", "2023-12-31", "2024-03-31 08:00:00", json_url="/h2.json"),
         ]},
-        "https://filings.xbrl.org/g0.json": _report(2024),
+        "https://filings.xbrl.org/g0.json": g0,
         "https://filings.xbrl.org/g1.json": _report(2025),
         "https://filings.xbrl.org/h0.json": _report(2023, months=6),
         "https://filings.xbrl.org/h1.json": _report(2023),

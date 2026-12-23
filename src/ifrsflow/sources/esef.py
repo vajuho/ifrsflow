@@ -65,8 +65,8 @@ def oim_date(stamp: str, is_end: bool) -> date:
 
 def annual_period(payload: dict) -> date | None:
     """The end of the fiscal year the report covers, or None for an interim report.
-    Some interim reports also show the last 12 months, but most of their figures are
-    for a shorter period."""
+    Interim reports can show a full year too (the last 12 months, or Carlsberg's previous
+    year), but they also have many figures for a shorter period ending then or later."""
     annual: Counter[date] = Counter()
     shorter: Counter[date] = Counter()
     for fact in payload.get("facts", {}).values():
@@ -80,13 +80,16 @@ def annual_period(payload: dict) -> date | None:
                 shorter[last] += 1
     if not annual:
         return None
-    last = max(annual)
-    return None if shorter[last] > annual[last] else last
+    # the 2024 report of Grieg Seafood has a single fact for 2025, so one is not enough
+    last = max(end for end, n in annual.items() if n > max(annual.values()) / 10)
+    later = sum(n for end, n in shorter.items() if end > last)
+    # an annual report can have a fourth quarter, or a stray fact after the year end
+    return None if shorter[last] > annual[last] or later > annual[last] / 10 else last
 
 
-def annual_reports(index: dict, folder: Path) -> list[tuple[dict, dict]]:
-    """The downloaded annual reports as (metadata, content), one per fiscal year end: the
-    preferred copy of each. Restated figures still arrive as comparatives in the next
+def annual_reports(index: dict, folder: Path) -> list[tuple[date, dict, dict]]:
+    """The downloaded annual reports as (fiscal year end, metadata, content), one per year:
+    the preferred copy of each. Restated figures still arrive as comparatives in the next
     year's report."""
     best: dict[date, tuple[dict, dict]] = {}
     unavailable = set(index.get("unavailable", []))
@@ -103,7 +106,7 @@ def annual_reports(index: dict, folder: Path) -> list[tuple[dict, dict]]:
             end = annual_period(payload)
             if end and (end not in best or filed_date(attrs) < filed_date(best[end][0])):
                 best[end] = (attrs, payload)
-    return [best[end] for end in sorted(best)]
+    return [(end, *best[end]) for end in sorted(best)]
 
 
 def _read(path: Path) -> dict | None:
