@@ -87,16 +87,31 @@ def annual_period(payload: dict) -> date | None:
     return None if shorter[last] > annual[last] or later > annual[last] / 10 else last
 
 
+def _is_interim(period: str, annual: list[str], listed: list[str]) -> bool:
+    """Whether a report can be skipped by its date alone: it is not from the time of year
+    of a known annual report, and one from that time of year precedes it by under a year.
+    Novo Nordisk lists 18 quarterly reports among its annual ones."""
+    def same_season(a: str, b: str) -> bool:
+        days = abs((date.fromisoformat(a) - date.fromisoformat(b)).days) % 365
+        return min(days, 365 - days) <= 20
+
+    if not annual or any(same_season(period, a) for a in annual):
+        return False
+    return any(same_season(p, a) and
+               0 < (date.fromisoformat(period) - date.fromisoformat(p)).days < MIN_ANNUAL_DAYS
+               for p in listed for a in annual)
+
+
 def annual_reports(index: dict, folder: Path) -> list[tuple[date, dict, dict]]:
     """The downloaded annual reports as (fiscal year end, metadata, content), one per year:
     the preferred copy of each. Restated figures still arrive as comparatives in the next
     year's report."""
     best: dict[date, tuple[dict, dict]] = {}
-    unavailable = set(index.get("unavailable", []))
+    skipped = set(index.get("skipped", []))  # not downloaded, on purpose
     for period, filings in candidates(index["filings"]).items():
         paths = [(f["attributes"], folder / f"{f['attributes']['fxo_id']}.json") for f in filings]
         present = [(a, p) for a, p in paths if p.exists()]
-        if not present and not all(a["fxo_id"] in unavailable for a, _ in paths):
+        if not present and not all(a["fxo_id"] in skipped for a, _ in paths):
             raise SourceDataError(f"the report for {period} is missing from {folder}; run fetch "
                                   "again without --offline")
         for attrs, path in present:
@@ -142,16 +157,23 @@ class EsefSource:
         filings = self._list_filings(http, company.lei)
         if not filings:
             raise LookupError(f"filings.xbrl.org has no reports by {company.name} ({company.lei})")
-        unavailable = []
-        for period, options in candidates(filings).items():
-            for f in options:  # the next one only if this is not the period's annual report
-                attrs = f["attributes"]
-                payload = self._report(http, attrs, folder, company.name)
+        skipped = []
+        annual: list[str] = []  # listed period ends of the annual reports found so far
+        by_period = candidates(filings)
+        # most fiscal years end in December, so start there
+        for period in sorted(by_period, key=lambda p: (p[5:7] == "12", p), reverse=True):
+            ids = [f["attributes"]["fxo_id"] for f in by_period[period]]
+            if _is_interim(period, annual, list(by_period)):
+                skipped += ids
+                continue
+            for f in by_period[period]:  # the next one only if this is not the annual report
+                payload = self._report(http, f["attributes"], folder, company.name)
                 if payload is None:
-                    unavailable.append(attrs["fxo_id"])
+                    skipped.append(f["attributes"]["fxo_id"])
                 elif str(annual_period(payload)) == period:
+                    annual.append(period)
                     break
-        index = {"lei": company.lei, "filings": filings, "unavailable": unavailable}
+        index = {"lei": company.lei, "filings": filings, "skipped": skipped}
         write_file(index_path, json.dumps(index, indent=1).encode())
         return raw
 

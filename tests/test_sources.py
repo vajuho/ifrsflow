@@ -247,3 +247,22 @@ def test_european_companies_work_without_sec_contact(tmp_path, monkeypatch):
         find_company("AAPL", ticker_path=tickers, directory=Registry())
     with pytest.raises(CompanyNotFoundError, match="offline"):
         find_company("Euro", offline=True, ticker_path=tickers)
+
+
+def test_interim_reports_are_not_downloaded_once_an_annual_one_is_known(tmp_path):
+    def listed(day):
+        return _filing(day, day, "2025-03-01 08:00:00", json_url=f"/{day}.json")
+
+    base = "https://filings.xbrl.org/"
+    http = FakeHttp({
+        LISTING: {"data": [listed(d) for d in ("2022-06-30", "2023-12-31", "2024-06-30",
+                                               "2024-12-31", "2025-03-31")]},
+        base + "2024-12-31.json": _report(2024), base + "2023-12-31.json": _report(2023),
+        # no December report precedes this one: it could be from before a change of year end
+        base + "2022-06-30.json": _report(2022, months=6)})
+    src = EsefSource(raw_dir=tmp_path, http=http)
+    raw = src.fetch(EU)
+    assert sorted(http.calls[1:]) == [base + f"{d}.json" for d in
+                                      ("2022-06-30", "2023-12-31", "2024-12-31")]
+    assert {r["fiscal_year"] for r in normalize(raw)} == {2023, 2024}
+    assert normalize(src.fetch(EU, offline=True))  # the skipped ones are not missed
