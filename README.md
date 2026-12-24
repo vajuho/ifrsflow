@@ -24,19 +24,20 @@ It covers US companies (from [SEC EDGAR](https://www.sec.gov/edgar)) and many Eu
 
 ### How close is it?
 
-A check with another company: KONE, financial year 2025, EUR million, against KONE's own
-year-end report.
+NVIDIA, financial year 2026, USD million, against
+[NVIDIA's own results](https://nvidianews.nvidia.com/news/nvidia-announces-financial-results-for-fourth-quarter-and-fiscal-2026):
 
 | | Workbook | Published |
 |---|---:|---:|
-| Return on equity | 34.6% | 34.7% |
-| Market cap, at KONE's year-end price of EUR 60.56 | 31,405 | 31,362 |
-| Net debt, adjusted the way KONE does it | −694.4 | −699.8 |
-| Net gearing on that basis | −24.6% | −24.8% |
+| Revenue | 215,938 | 215,938 |
+| Gross margin | 71.1% | 71.1% |
+| Net income | 120,067 | 120,067 |
+| Short-term and long-term debt | 8,468 | 8,468 |
+| Free cash flow | 96,676 | 96,575 |
 
-KONE's return on equity includes minority owners' share of the profit; the workbook's is for
-KONE's own shareholders. The other differences come from rounded EPS and from items KONE does
-not tag.
+The free cash flow differs because NVIDIA also subtracts 101 million of "principal payments on
+property and equipment and intangible assets". The workbook uses one definition for every
+company: operating cash flow minus capital expenditure.
 
 ## Install
 
@@ -58,34 +59,34 @@ SEC only. European companies work without this.
 
 Run the commands in the project folder: downloads, prices and workbooks are saved there.
 
-The example is KONE, because European companies need no contact address.
+The example is NVIDIA. It is a US company, so add your contact address to `.env` first, as
+described above.
 
 **1. Get the data.**
 
 ```bash
-ifrsflow fetch KONE
+ifrsflow fetch NVDA
 ```
 
-This downloads the reports, which can take a few minutes the first time, and makes a file for
-the share prices, `prices/KONE_OYJ.csv`. With a free [EODHD](https://eodhd.com) key in `.env`
-it also fills in the prices it can get
-([how](docs/methodology.md#from-eodhd)).
+This downloads the figures and makes a file for the share prices, `prices/NVDA.csv`. European
+companies can take a few minutes the first time. With a free [EODHD](https://eodhd.com) key in
+`.env` it also fills in the prices it can get ([how](docs/methodology.md#from-eodhd)).
 
 **2. Type in the prices that are missing**, if you want P/E, market cap and the other
 valuation figures. Share prices are not in annual reports.
 
 | fiscal_year | fiscal_year_end | price | currency | source | retrieved |
 |---|---|---|---|---|---|
-| 2025 | 2025-12-31 | 60.56 | EUR | KONE year-end report | 2025-12-30 |
-| latest | | *today's price* | EUR | *where you got it* | *its date* |
+| 2026 | 2026-01-25 | *closing price* | USD | *where you got it* | *its date* |
+| latest | | *today's price* | USD | *where you got it* | *its date* |
 
 The file has two more columns, `fx_rate` and `split_since_report`, which can usually stay
 empty ([when to use them](docs/methodology.md#share-prices)).
 
-**3. Make the workbook.** It is saved as `exports/KONE_OYJ.xlsx`.
+**3. Make the workbook.** It is saved as `exports/NVDA.xlsx`.
 
 ```bash
-ifrsflow excel KONE
+ifrsflow excel NVDA
 ```
 
 Run this again whenever you change the prices file.
@@ -131,9 +132,10 @@ Add `--help` to any command for its options.
 - **Companies change old figures.** When a later report corrects a year, the workbook uses the
   corrected figure. The Ratios sheet says which years are then not comparable.
 - **Net debt is debt minus cash for every company**, so that companies can be compared. Many
-  publish a figure of their own; a separate row adjusts for pensions and deposits.
-- **Dividend yield is often blank** for European companies, KONE included, because many do
-  not tag their dividend per share.
+  publish a figure of their own. Cash does not include marketable securities, which NVIDIA
+  has a lot of. For European companies a separate row adjusts for pensions and deposits.
+- **Dividend yield is often blank** for European companies, because many do not tag their
+  dividend per share.
 - **Banks and insurers** work only partly: they have no current assets, EBITDA and so on.
 - **Not every European company is available.** filings.xbrl.org lacks some countries and
   companies, such as SAP and Siemens. Some of those file with SEC, so try the US ticker.
