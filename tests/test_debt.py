@@ -257,3 +257,24 @@ def test_us_finance_leases_are_noted():
     d = debt(us=True, debt_noncurrent=500e6, debt_current=1e6, finance_lease_noncurrent=40e6)
     assert total(d) == 501e6
     assert "Finance leases of 40.0 million are not added" in d.notes[0]
+
+
+def test_a_rounded_total_from_the_notes_is_not_new_debt():
+    """Johnson & Johnson tags short-term borrowings, which include the current part of the
+    long-term debt, and the same amount as "$2.6 billion" in the notes."""
+    d = debt(us=True, debt_noncurrent=32_635e6, debt_current=1_799e6,
+             short_term_borrowings=2_631e6, debt_current_total=2_600e6)
+    assert total(d) == 35_266e6  # 2020
+    d = debt(us=True, debt_noncurrent=39_438e6, debt_current=2_000e6,
+             short_term_borrowings=8_495e6, debt_current_total=8_500e6)
+    assert total(d) == 47_933e6  # 2025, as published
+    # the rounded total can also stand for the sum of the parts
+    d = debt(us=True, debt_noncurrent=5_000e6, debt_current=1_010e6,
+             short_term_borrowings=2_020e6, debt_current_total=3_000e6)
+    assert total(d) == 8_030e6
+
+
+def test_an_exact_total_is_used_as_it_is():
+    d = debt(us=True, debt_noncurrent=5_000e6, debt_current=1_010e6,
+             short_term_borrowings=2_020e6, debt_current_total=3_456e6)
+    assert total(d) == 8_456e6

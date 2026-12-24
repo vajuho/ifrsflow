@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from datetime import date
 from pathlib import Path
@@ -42,7 +43,10 @@ def parse_number(text: str, delimiter: str = ",") -> float | None:
         return None
     if delimiter == ";" and "," in raw:
         raw = raw.replace(".", "").replace(",", ".")
-    return float(raw)
+    value = float(raw)
+    if not math.isfinite(value):  # float() accepts "nan" and "inf"
+        raise ValueError(raw)
+    return value
 
 
 def parse_date(text: str) -> date | None:
@@ -87,10 +91,13 @@ def read_price_rows(path: Path) -> tuple[list[dict[str, str]], str]:
         for column in ("price", "fx_rate", "split_since_report"):
             value = row.get(column, "")
             try:
-                parse_number(value, delimiter)
+                number = parse_number(value, delimiter)
             except ValueError:
                 raise PriceFileError(f"{where}: {column} {value!r} is not a number "
                                      "(write 1234.56)") from None
+            if number is not None and number <= 0:
+                raise PriceFileError(f"{where}: {column} must be above zero, not {value!r}; "
+                                     "leave it empty if it is not known")
         try:
             parse_date(row.get("retrieved", ""))
         except ValueError:

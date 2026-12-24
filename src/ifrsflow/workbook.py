@@ -40,6 +40,14 @@ def pt_to_px(pt: float) -> int:
     return round(pt * 4 / 3)
 
 
+class Text(str):
+    """Text typed by the user: never a formula, even if it starts with "="."""
+
+
+def _is_formula(value) -> bool:
+    return isinstance(value, str) and value.startswith("=") and not isinstance(value, Text)
+
+
 class Book:
     """Collects cells (value or formula, plus style) and writes them on close,
     after computing every formula's result."""
@@ -94,7 +102,7 @@ class Book:
         if cell is None:
             return None
         v = cell[0]
-        if isinstance(v, str) and v.startswith("="):
+        if _is_formula(v):
             key = (sheet, row, col)
             if key not in self._results:
                 self._results[key] = XLError("#REF!")  # circular reference guard
@@ -107,7 +115,7 @@ class Book:
         errors = []
         for (sheet, row, col), (v, style) in sorted(self.cells.items()):
             ws, fmt, r, c = self.ws[sheet], self._format(style), row - 1, col - 1
-            if isinstance(v, str) and v.startswith("="):
+            if _is_formula(v):
                 result = self.value(sheet, row, col)
                 if isinstance(result, XLError):
                     errors.append((sheet, xl_rowcol_to_cell(r, c), result.code))
@@ -119,6 +127,8 @@ class Book:
                 ws.write_datetime(r, c, v, fmt)
             elif v is None:
                 ws.write_blank(r, c, None, fmt)
+            elif isinstance(v, Text) and v[:1] in ("=", "{"):
+                ws.write_string(r, c, v, fmt)
             else:
                 ws.write(r, c, v, fmt)
         self.wb.close()

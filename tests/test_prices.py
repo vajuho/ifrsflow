@@ -1,4 +1,4 @@
-"""`ifrsflow prices` and the prices file. All prices and listings here are invented."""
+"""Prices from EODHD and the prices file. All prices and listings here are invented."""
 from __future__ import annotations
 
 from datetime import date
@@ -274,3 +274,11 @@ def test_settings_from_the_environment(monkeypatch):
     assert daily_limit() == 20
     monkeypatch.setenv("EODHD_DAILY_LIMIT", "100000")
     assert daily_limit() == 100_000
+
+
+@pytest.mark.parametrize("price", ["-60", "0", "nan", "inf"])
+def test_impossible_prices_are_refused(tmp_path, price):
+    path = tmp_path / "p.csv"
+    path.write_text(f"fiscal_year,price,currency\n2024,{price},USD\n")
+    with pytest.raises(PriceFileError, match="line 2: price"):
+        read_price_rows(path)

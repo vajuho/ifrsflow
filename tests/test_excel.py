@@ -516,7 +516,7 @@ def test_price_date_is_a_real_date(export):
     # TEXT(date, "yyyy-mm-dd") would show wrongly in a Finnish Excel ("vvvv-kk-pp")
     prices = "fiscal_year,price,currency,source,retrieved\nlatest,30,USD,test,2025-03-01\n"
     wb, values = export(prices)
-    assert rows(values["Summary"], 0)["Price date / Kurssin päivä"][1].value == datetime(2025, 3, 1)
+    assert rows(values["Summary"], 0)["Price date / Kurssipäivä"][1].value == datetime(2025, 3, 1)
     assert not any("TEXT(" in str(c.value) for ws in wb for r in ws.iter_rows() for c in r)
 
 
@@ -585,7 +585,7 @@ def test_five_year_growth_and_peg(tmp_path):
 
 
 def test_split_without_exchange_rate_is_blank(export):
-    # `ifrsflow prices` writes such a row, and it used to stop the export
+    # `ifrsflow fetch` writes such a row, and it used to stop the export
     header = "fiscal_year,price,currency,source,retrieved,fx_rate,split_since_report\n"
     _, values = export(header + "latest,10,EUR,test,2025-03-01,,4\n")
     assert rows(values["Market data"])["Latest"][7].value in ("", None)
@@ -642,3 +642,45 @@ def test_gross_profit_is_not_built_for_ifrs(tmp_path, xbrl_json_payload):
     income = rows(load_workbook(path, data_only=True)["Income statement"])
     assert income["Cost of revenue"][-1].value == pytest.approx(900 / 1e6)
     assert income["Gross profit"][-1].value in ("", None)
+
+
+def test_text_that_looks_like_a_formula(export):
+    _, values = export("fiscal_year,price,currency,source,retrieved\n"
+                       "2024,25,USD,=foo bar,2025-01-02\nlatest,30,USD,{=1+1},2025-03-01\n")
+    market = rows(values["Market data"])
+    assert market[2024][4].value == "=foo bar" and market["Latest"][4].value == "{=1+1}"
+
+
+def restated_company(change_first_year):
+    """Revenue of 2022-2024, where the report for 2024 changes 2023, and 2022 if asked."""
+    own = [edgar_fact(v, f"{y}-12-31", f"0000000001-{y - 1999}-000001", f"{y + 1}-02-01",
+                      start=f"{y}-01-01") for y, v in ((2022, 1000), (2023, 1100), (2024, 900))]
+    later = [edgar_fact(v, f"{y}-12-31", "0000000001-25-000001", "2025-02-01",
+                        start=f"{y}-01-01")
+             for y, v in ((2022, 800), (2023, 880))[0 if change_first_year else 1:]]
+    con = init_db(":memory:")
+    upsert_company(con, Company("cik:1", "Test", cik="1"))
+    upsert_rows(con, normalize_edgar({"cik": 1, "facts": {"us-gaap": {
+        "Revenues": {"units": {"USD": own + later}}}}}, "cik:1"))
+    return con
+
+
+def test_restated_years_are_noted(tmp_path):
+    con = restated_company(change_first_year=False)
+    (note,) = load_company(con, "cik:1", 10).restated
+    assert note.startswith("Revenue was changed in a later report for FY2023 (−20.0%).")
+    assert "not comparable in FY2023" in note and "FY2024" not in note
+    path = export_company(con, Company("cik:1", "Test", cik="1"), tmp_path / "t.xlsx")
+    for sheet in ("Ratios", "Sources"):
+        column = [c.value for c in load_workbook(path)[sheet]["A"]]
+        assert f"Note: {note}" in column
+
+
+def test_years_restated_alike_stay_comparable():
+    (note,) = load_company(restated_company(change_first_year=True), "cik:1", 10).restated
+    assert "FY2022 (−20.0%), FY2023 (−20.0%)" in note and "not comparable" not in note
+
+
+def test_nothing_restated_gives_no_note(export):
+    export()
+    assert load_company(export.con, "cik:1", 10).restated == []

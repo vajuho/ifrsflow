@@ -123,7 +123,7 @@ RATIO_LIST = [
           "Net income / average equity of owners of parent (opening and closing)",
           "Tilikauden tulos / emoyhtiön omistajien oma pääoma, vuoden alun ja lopun keskiarvo",
           "Return the company earns on the owners' money.",
-          "Kuinka hyvin yritys tuottaa omistajien sijoittamalle pääomalle. "
+          "Kuinka hyvin yritys tuottaa voittoa omistajien sijoittamalle pääomalle. "
           "Yksinkertaistettu: ei verojen tai rahoituserien oikaisuja."),
     Ratio("roa", P, "Return on assets (ROA)", "Kokonaispääoman tuotto-% (ROA)", PCT,
           _return_on_average("net_income", "total_assets"),
@@ -137,7 +137,8 @@ RATIO_LIST = [
           "(Tulos ennen veroja + korkokulut) / keskimääräinen (oma pääoma + korollinen vieras "
           "pääoma)",
           "Return on the capital invested by owners and lenders.",
-          "Kuinka hyvin yritys tuottaa omistajien ja lainanantajien sijoittamalle pääomalle."),
+          "Kuinka hyvin yritys tuottaa voittoa omistajien ja lainanantajien sijoittamalle "
+          "pääomalle."),
     Ratio("current_ratio", LQ, "Current ratio", "Current ratio (maksuvalmiussuhde)", MULT,
           _div("current_assets", "current_liabilities"),
           "Current assets / Current liabilities",
@@ -151,7 +152,7 @@ RATIO_LIST = [
           "(Current assets − Inventories) / Current liabilities",
           "(Lyhytaikaiset varat − vaihto-omaisuus) / Lyhytaikainen vieras pääoma",
           "Can short-term debts be paid without selling inventory? Above 1 means yes.",
-          "Riittävätkö rahoitusomaisuus ja saamiset lyhytaikaisiin velkoihin ilman varastoa? "
+          "Riittävätkö rahat ja saamiset lyhytaikaisiin velkoihin ilman varaston myyntiä? "
           "Yli 1 = riittävät."),
     Ratio("equity_ratio", LV, "Equity ratio", "Omavaraisuusaste", PCT,
           _div("total_equity", "total_assets"),
@@ -252,11 +253,11 @@ VALUATION_LIST = [
           "Share price × Shares for market cap (millions): shares outstanding, else diluted "
           "shares", "Osakekurssi × ulkona olevat osakkeet (tai laimennettu osakemäärä) (milj.)",
           "What the stock market values the company's equity at.",
-          "Mihin osakemarkkinat arvostavat yhtiön oman pääoman."),
+          "Kuinka arvokkaana osakemarkkinat pitävät yhtiön omaa pääomaa."),
     Ratio("net_debt", MV, "Net debt", "Nettovelka", AMT,
           lambda c: (c.r("net_debt"), [c.r("net_debt")]),
           "Interest-bearing debt − Cash, from the Balance sheet",
-          "Korollinen vieras pääoma − rahavarat, taseelta",
+          "Korollinen vieras pääoma − rahavarat, taseesta",
           "Debt left if all cash were used to repay it. Negative = net cash.",
           "Velka, joka jää, jos kaikki rahavarat käytetään lainojen maksuun. "
           "Negatiivinen = nettokassa."),
@@ -268,7 +269,7 @@ VALUATION_LIST = [
     Ratio("eps", VM, "Diluted EPS", "Tulos/osake (laimennettu)", PER_SHARE,
           lambda c: (c.r("eps_diluted"), [c.r("eps_diluted")]),
           "Diluted EPS from the Cash flow sheet, as first reported",
-          "Laimennettu tulos per osake Cash flow -välilehdeltä, alkuperäisenä",
+          "Laimennettu tulos per osake Cash flow -välilehdeltä, alun perin raportoituna",
           "Earnings per share, the denominator of P/E. Price = P/E × EPS.",
           "Osakekohtainen tulos, P/E-luvun nimittäjä. Kurssi = P/E × tulos/osake."),
     Ratio("pe", VM, "P/E", "P/E-luku", MULT1, _positive_div(lambda c: c.price, "eps_diluted"),
@@ -283,11 +284,11 @@ VALUATION_LIST = [
           "Market cap / Equity of owners of parent (blank if equity ≤ 0)",
           "Markkina-arvo / emoyhtiön omistajien oma pääoma (tyhjä, jos ≤ 0)",
           "Price paid per unit of book equity.",
-          "Kuinka monta kertaa kirjanpidon oma pääoma osakkeista maksetaan."),
+          "Kuinka moninkertainen markkina-arvo on omaan pääomaan verrattuna."),
     Ratio("ps", VM, "P/S", "P/S-luku", MULT1,
           lambda c: (f"{c.v('market_cap')}/{c.r('revenue')}", [c.v("market_cap"), c.r("revenue")]),
           "Market cap / Revenue", "Markkina-arvo / liikevaihto",
-          "Price paid per unit of sales.", "Kuinka monta kertaa liikevaihto osakkeista maksetaan."),
+          "Price paid per unit of sales.", "Kuinka moninkertainen markkina-arvo on liikevaihtoon verrattuna."),
     Ratio("ev_ebitda", VM, "EV/EBITDA", "EV/EBITDA", MULT1,
           _positive_div(lambda c: c.v("ev"), "ebitda"),
           "EV / EBITDA (blank if EBITDA ≤ 0)", "Yritysarvo / käyttökate (tyhjä, jos ≤ 0)",
@@ -337,8 +338,8 @@ VALUATION_LIST = [
           _positive_div("free_cash_flow", "net_income"),
           "Free cash flow / Net income", "Vapaa kassavirta / tilikauden tulos",
           "How much of the reported profit turns into free cash. Around 100% or more is healthy.",
-          "Kuinka suuri osa tuloksesta muuttuu vapaaksi kassavirraksi. Noin 100 % tai yli "
-          "on terve."),
+          "Kuinka suuri osa tuloksesta muuttuu vapaaksi kassavirraksi. Noin 100 % tai "
+          "enemmän on hyvä taso."),
     Ratio("interest_coverage", QR, "Interest coverage", "Korkojen kattavuus", MULT1,
           _positive_div("operating_income", "interest_expense"),
           "Operating income / Interest expense", "Liikevoitto / korkokulut",
@@ -349,19 +350,19 @@ VALUATION_LIST = [
           "Net debt / EBITDA (blank if EBITDA ≤ 0)", "Nettovelka / käyttökate (tyhjä, jos ≤ 0)",
           "Years of EBITDA needed to repay net debt. Above about 3x is high.",
           "Kuinka monen vuoden käyttökatteella nettovelka maksettaisiin. Yli noin 3 on korkea."),
-    Ratio("eps_growth", PG, "EPS growth", "Tulos/osake muutos-%", PCT,
+    Ratio("eps_growth", PG, "EPS growth", "Tulos/osake, muutos-%", PCT,
           _growth("eps_diluted", split_adjusted=True),
           "EPS / previous EPS − 1, both divided by the share-split factor",
           "Tulos/osake / edellisen vuoden tulos/osake − 1, osakesplitit huomioiden",
           "Growth in earnings per share, adjusted for share splits.",
           "Osakekohtaisen tuloksen kasvu osakesplitit huomioiden."),
-    Ratio("dps_growth", PG, "DPS growth", "Osinko/osake muutos-%", PCT,
+    Ratio("dps_growth", PG, "DPS growth", "Osinko/osake, muutos-%", PCT,
           _growth("dividends_per_share", split_adjusted=True),
           "DPS / previous DPS − 1, both divided by the share-split factor",
           "Osinko/osake / edellisen vuoden osinko/osake − 1, osakesplitit huomioiden",
           "Growth in dividend per share, adjusted for share splits.",
           "Osakekohtaisen osingon kasvu osakesplitit huomioiden."),
-    Ratio("eps_cagr", PG, "EPS CAGR (5 years)", "Tulos/osake kasvu, 5 v. CAGR", PCT, _eps_cagr,
+    Ratio("eps_cagr", PG, "EPS CAGR (5 years)", "Tulos/osake, vuosikasvu 5 v. (CAGR)", PCT, _eps_cagr,
           "(EPS / EPS 5 years earlier)^(1/5) − 1, split-adjusted; blank if fewer than 6 years "
           "or either EPS ≤ 0",
           "(Tulos/osake / tulos/osake 5 v. sitten)^(1/5) − 1, splitit huomioiden; tyhjä, jos "
@@ -428,12 +429,12 @@ DERIVED_DEFINITIONS = [
      ("Product, from this year on, of the splits found between two reports: EPS as first "
       "reported / the same EPS in the next year's report, where that is a usual split ratio "
       "(2, 3, 4, 10, ... or 1/n) within rounding"),
-     ("Tulo tästä vuodesta eteenpäin raporttien välillä havaituista spliteistä (tulos/osake "
-      "alkuperäisenä / sama luku seuraavan vuoden raportissa)"),
+     ("Tästä vuodesta eteenpäin raporttien välillä havaitut splitit kerrottuna keskenään "
+      "(alun perin raportoitu tulos/osake / sama luku seuraavan vuoden raportissa)"),
      ("How many of today's shares one share was at the time. Per-share figures are shown as "
      "first reported, matching that year's share price; growth rates divide by this factor."),
-     ("Montako nykyistä osaketta yksi silloinen osake vastaa. Osakekohtaiset luvut näytetään "
-     "alkuperäisinä, jolloin ne vastaavat saman vuoden kurssia; kasvuprosentit oikaistaan "
+     ("Kuinka montaa nykyistä osaketta yksi silloinen osake vastaa. Osakekohtaiset luvut näytetään "
+     "alun perin raportoituina, jolloin ne vastaavat saman vuoden kurssia; kasvuprosentit oikaistaan "
      "tällä kertoimella.")),
 ]
 

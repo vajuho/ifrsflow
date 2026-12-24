@@ -115,7 +115,7 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
         "ifrs-full:AdjustmentsForDepreciationAndAmortisationExpense",
         # named "depreciation", but Nokia uses it for depreciation and amortisation
         "ifrs-full:AdjustmentsForDepreciationExpense",
-        # includes impairment losses (e.g. Novo Nordisk); visible in source_tag
+        # includes impairment losses (e.g. Novo Nordisk); company_data.py adds a note
         "ifrs-full:AdjustmentsForDepreciationAndAmortisationExpenseAndImpairmentLossReversalOfImpairmentLossRecognisedInProfitOrLoss",
     ]),
     "interest_expense": ("income", [
@@ -288,7 +288,6 @@ ITEMS: dict[str, tuple[str, list[str]]] = {
 # "airbus:LongtermFinancingLiabilities"). It is never counted, but debt.py needs to know
 # that it exists. The largest such amount is stored; the tag is in source_tag.
 COMPANY_DEBT = "debt_other_tags"
-STANDARD_PREFIXES = ("ifrs-full:", "us-gaap:", "dei:", "srt:")
 _DEBT_WORDS = re.compile(r"Borrowing|Loan|Debt|BondsIssued|LeaseLiabilit|InterestBearingLiabilit|"
                          r"InterestBearingCurrentLiabilit|(?:Longterm|LongTerm|Shortterm|ShortTerm|"
                          r"Current|Noncurrent)Financing")
@@ -296,10 +295,6 @@ _NOT_DEBT = re.compile(
     r"Receivable|Asset|Increase|Decrease|Change|Proceeds|Repayment|Payment|Expense|Income|Cost|"
     r"Interest(?!Bearing)|NonInterestBearing|NetDebt|Revaluation|Discount|Unamorti[sz]ed|Undrawn|"
     r"Held|LoansAndAdvances|DebtSecurities(?!.*(?:Issued|Borrowing))")
-
-
-def is_company_specific(tag: str) -> bool:
-    return ":" in tag and not tag.startswith(STANDARD_PREFIXES)
 
 
 # For SEC filings, which tag the notes too, only the tags that can be balance sheet lines

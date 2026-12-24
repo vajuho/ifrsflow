@@ -67,6 +67,17 @@ def _side(x: dict[str, float], base: dict[str, float], side: str,
     return {}
 
 
+def _exact_match(total: float, parts: dict[str, float]) -> dict[str, float] | None:
+    """The parts that a total given as a round number stands for. Johnson & Johnson tags
+    short-term borrowings of 2,631 million, and in the notes "$2.6 billion" as the total."""
+    digits = str(int(abs(total)))
+    unit = 10 ** (len(digits) - len(digits.rstrip("0")))
+    tolerance = min(unit / 2, MATERIAL * abs(total))
+    options = [parts, *({k: v} for k, v in parts.items())]
+    best = min(options, key=lambda p: abs(sum(p.values()) - total))
+    return best if 0 < abs(sum(best.values()) - total) <= tolerance else None
+
+
 def _current_base(x: dict[str, float], us_gaap: bool) -> dict[str, float]:
     """Total current borrowings, else the current portion of long-term borrowings plus
     short-term borrowings (which already include any commercial paper)."""
@@ -76,6 +87,9 @@ def _current_base(x: dict[str, float], us_gaap: bool) -> dict[str, float]:
     total = x.get("debt_current_total")
     if total is None:
         return parts
+    exact = _exact_match(total, parts)
+    if exact:
+        return exact
     if total >= max(parts.values(), default=0.0) * (1 - ROUNDING):
         return {"debt_current_total": total}
     if us_gaap:  # DebtCurrent is sometimes used for one kind of current debt only

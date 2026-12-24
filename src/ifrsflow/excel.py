@@ -53,6 +53,7 @@ from ifrsflow.workbook import (
     WHITE,
     YEAR,
     Book,
+    Text,
     pt_to_px,
 )
 
@@ -82,7 +83,7 @@ COMPONENT_LABELS = {  # debt.DEBT_ITEMS
                      "josta pitkäaikaisten lainojen lyhytaikainen osuus"),
     "debt_current_total": ("of which current borrowings", "josta lyhytaikaiset lainat"),
     "debt_total": ("of which long-term debt, total", "josta pitkäaikainen velka yhteensä"),
-    "short_term_borrowings": ("of which short-term borrowings", "josta muut lyhytaikaiset lainat"),
+    "short_term_borrowings": ("of which short-term borrowings", "josta lyhytaikaiset lainat"),
     "commercial_paper": ("of which commercial paper", "josta yritystodistukset"),
     "other_short_term_borrowings": ("of which other short-term borrowings",
                                     "josta muut lyhytaikaiset lainat"),
@@ -357,8 +358,8 @@ def _market_data(book: Book, data: CompanyData, prices: dict) -> None:
         if p.get("price") is None:
             price_style["bg_color"] = INPUT_FILL
         book.put(s, r, 3, p.get("price"), **price_style)
-        book.put(s, r, 4, p.get("currency") or ccy, font_color=INPUT_BLUE)
-        book.put(s, r, 5, p.get("source") or None, font_color=INPUT_BLUE)
+        book.put(s, r, 4, Text(p.get("currency") or ccy), font_color=INPUT_BLUE)
+        book.put(s, r, 5, Text(p["source"]) if p.get("source") else None, font_color=INPUT_BLUE)
         book.put(s, r, 6, p.get("retrieved"), font_color=INPUT_BLUE, num_format=DATE)
         book.put(s, r, 7, p.get("fx_rate"), font_color=INPUT_BLUE, num_format="0.0000",
                  align="right")
@@ -382,8 +383,8 @@ def _market_data(book: Book, data: CompanyData, prices: dict) -> None:
              f"currency in {ccy})."),
             ("If the shares were split between the fiscal year end and the annual report, divide "
              "the year-end price by the split ratio, because the report's figures are per new "
-             "share. / Jos osake splitattiin tilinpäätöspäivän ja raportin välissä, jaa kurssi "
-             "split-suhteella."),
+             "share. / Jos osakkeille tehtiin split tilinpäätöspäivän ja raportin julkaisun "
+             "välillä, jaa kurssi splitin suhdeluvulla."),
             ("Prices typed here are lost when the workbook is made again: keep them in the "
              "prices file. / Säilytä kurssit prices-tiedostossa; tähän kirjoitetut katoavat, "
              "kun työkirja tehdään uudelleen."),
@@ -482,7 +483,7 @@ def _summary(book: Book, company: Company, data: CompanyData, latest_col: str) -
     after_key = block(11, f"Key figures FY{fy} / Avainluvut", key_items, light_from=5)
     m = book.rows[MARKET]["latest"]
     md = f"'{MARKET}'!"
-    value_items = [("Price date / Kurssin päivä", f"{md}F{m}", DATE),
+    value_items = [("Price date / Kurssipäivä", f"{md}F{m}", DATE),
                    *((label, book.ref(key, latest_col, VALUATION), fmt)
                      for label, key, fmt in VALUATION_FIGURES)]
     after_value = block(after_key + 1, "Valuation (latest) / Arvostus", value_items, light_from=0)
@@ -709,6 +710,9 @@ def export_company(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
                  "ovat kaavoja: klikkaa solua nähdäksesi laskutavan. Definitions on the "
                  "Ratio definitions sheet / kaavat Ratio definitions -välilehdellä.",
                  data.years, [ctx(j) for j in range(len(data.years))])
+    for i, note in enumerate(data.restated):
+        book.put(RATIOS, max(book.rows[RATIOS].values()) + 2 + i, 1, f"Note: {note}",
+                 italic=True, font_color=GREY, font_size=9)
     latest = prices.get("latest", {})
     latest_label = (f"Latest ({latest['retrieved'].isoformat()})" if latest.get("retrieved")
                     else "Latest")

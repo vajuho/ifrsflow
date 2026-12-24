@@ -19,6 +19,13 @@ FIRST_REPORTED = {"eps_diluted", "eps_basic", "dividends_per_share", "shares_dil
 COSTS = {"cost_of_revenue": "Cost of revenue", "interest_expense": "Interest expense",
          "depreciation_amortization": "Depreciation and amortisation", "capex": "Capital expenditure",
          "dividends_paid": "Dividends paid", "share_buybacks": "Share buybacks"}
+# Figures for which a later correction by the company is noted
+RESTATABLE = {"revenue": "Revenue", "cost_of_revenue": "Cost of revenue",
+              "gross_profit": "Gross profit", "operating_income": "Operating income",
+              "pretax_income": "Profit before tax", "net_income": "Net income",
+              "operating_cash_flow": "Operating cash flow", "total_assets": "Total assets",
+              "total_equity": "Total equity"}
+RESTATED = 0.02  # smaller changes are not mentioned
 SPLIT_RATIOS = (1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50, 100)
 
 
@@ -32,6 +39,7 @@ class CompanyData:
     notes: list[str] = field(default_factory=list)
     debt: dict[int, Debt] = field(default_factory=dict)  # fiscal year -> debt.evaluate()
     us_gaap: bool = False
+    restated: list[str] = field(default_factory=list)  # also shown on the Ratios sheet
 
     def get(self, item: str, fy: int) -> float | None:
         return self.values.get(item, {}).get(fy)
@@ -104,6 +112,8 @@ def load_company(con: duckdb.DuckDBPyConnection, company_id: str, years: int) ->
     debt_facts = _load_debt(con, company_id, data)
     data.sources = [row for _, row in sorted({**facts, **debt_facts}.items())]
     data.us_gaap = any(row[5].startswith("us-gaap:") for row in facts.values())
+    data.restated = _restatements(con, company_id, data, facts)
+    data.notes += data.restated
     _fill_equity(data, facts)
     _check_values(data)
     _note_sources(data, facts)
@@ -113,6 +123,35 @@ def load_company(con: duckdb.DuckDBPyConnection, company_id: str, years: int) ->
 
 def _list(years) -> str:
     return ", ".join(map(str, years))
+
+
+def _restatements(con, company_id: str, data: CompanyData, facts: dict) -> list[str]:
+    """What the company has changed since each year's own report. The latest figures are
+    used, so a year can be on another basis than the one before it."""
+    first = {(fy, item): value for fy, item, value, unit in con.execute(
+        "SELECT fiscal_year, item, value, unit FROM financials_versions WHERE company_id = ? "
+        "AND NOT is_comparative ORDER BY filed_date DESC", [company_id]).fetchall()
+        if unit == data.currency}  # the earliest report is last and stays
+    notes = []
+    for item, label in RESTATABLE.items():
+        change = {fy: facts[fy, item][3] / first[fy, item] - 1 for fy in data.years
+                  if (fy, item) in facts and first.get((fy, item))}
+        restated = [fy for fy in change if abs(change[fy]) > RESTATED]
+        if not restated:
+            continue
+        note = (f"{label} was changed in a later report for "
+                + ", ".join(f"FY{fy} ({change[fy]:+.1%})".replace("-", "−") for fy in restated)
+                + ". The latest figures are shown")
+        breaks = [fy for fy in restated if fy - 1 in data.years
+                  and abs(change[fy] - change.get(fy - 1, 0.0)) > RESTATED]
+        if breaks:
+            note += ("; the change from the year before is not comparable in "
+                     + ", ".join(f"FY{fy}" for fy in breaks))
+        if item == "revenue":
+            note += ("; margins of these years are not either, if the profit figure was not "
+                     "changed too")
+        notes.append(note + ".")
+    return notes
 
 
 def _load_debt(con, company_id: str, data: CompanyData) -> dict[tuple[int, str], tuple]:
@@ -204,6 +243,12 @@ def _note_sources(data: CompanyData, facts: dict) -> None:
         data.notes.append(f"Interest expense is not tagged for {_list(costs)}: total finance "
                           "costs are shown, which can include exchange and hedging losses. "
                           "This lowers interest coverage and raises ROI.")
+    impaired = [fy for fy in data.years
+                if "Impairment" in facts.get((fy, "depreciation_amortization"), ("",) * 6)[5]]
+    if impaired:
+        data.notes.append(f"Depreciation and amortisation includes write-downs (impairment) for "
+                          f"{_list(impaired)}. EBITDA is then before write-downs too, and higher "
+                          "than for a company that reports them separately.")
     basic = tagged("shares_diluted_avg", "ifrs-full:WeightedAverageShares")
     if basic:
         data.notes.append(f"The diluted share count is not tagged for {_list(basic)}: the basic "
@@ -223,9 +268,9 @@ def _note_sources(data: CompanyData, facts: dict) -> None:
         worst = max(0.005 / abs(eps) for eps in derived.values())
         data.notes.append(
             f"Share count not reported for {_list(derived)}: calculated as net income / diluted "
-            f"EPS. This is the year's average, so it differs from the year-end count if shares "
-            f"were bought back or issued, and EPS rounding alone can move it by {worst:.1%}. / Osakemäärä laskettu: tilikauden tulos / "
-            "laimennettu tulos per osake.")
+            "EPS. This is the year's average, so it differs from the year-end count if shares "
+            f"were bought back or issued, and EPS rounding alone can move it by {worst:.1%}. / "
+            "Osakemäärä laskettu: tilikauden tulos / laimennettu tulos per osake.")
     if not any(data.get("inventories", fy) is not None for fy in data.years):
         data.notes.append("No inventories are tagged in any year, so the quick ratio is blank. "
                           "If the company has none, it equals the current ratio.")
