@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import requests
 
@@ -144,7 +146,7 @@ def test_help_and_no_command_show_the_list(run):
     code, out, _ = run("help")
     assert code == 0
     for command in ("fetch", "excel", "show", "update-tickers", "help"):
-        assert f"\n  {command} " in out or f"\n    {command} " in out
+        assert re.search(rf"^ +{command}\s", out, re.MULTILINE), command
     assert run() == run("--help") == (0, out, "")
 
 
