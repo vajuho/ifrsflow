@@ -56,10 +56,10 @@ def retry_after(resp: requests.Response) -> float | None:
 
 class HttpClient:
     def __init__(self, session: requests.Session | None = None, retries: int = 3,
-                 timeout: float = 60.0) -> None:
+                 timeout: tuple[float, float] = (10.0, 60.0)) -> None:
         self.session = session or requests.Session()
         self.retries = retries
-        self.timeout = timeout
+        self.timeout = timeout  # seconds to connect (to each address), and to answer
         self._last_request: dict[str, float] = {}
 
     def _headers(self, host: str) -> dict[str, str]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import duckdb
 from ifrsflow.http import ConfigError
 from ifrsflow.models import Company
 from ifrsflow.normalize import detect_standard, normalize
+from ifrsflow.progress import waiting
 from ifrsflow.resolver import (
     DEFAULT_TICKER_FILE,
     AmbiguousCompanyError,
@@ -70,7 +72,8 @@ def find_company(query: str, offline: bool = False, ticker_path: Path = DEFAULT_
         except ConfigError as exc:
             problem = exc
     try:
-        company = resolve(query, ticker_map, directory)
+        with nullcontext() if offline else waiting(f"looking up {query}", keep=False):
+            company = resolve(query, ticker_map, directory)
     except CompanyNotFoundError as exc:
         if offline:
             raise CompanyNotFoundError(f"{exc} (offline: only stored companies and SEC's "

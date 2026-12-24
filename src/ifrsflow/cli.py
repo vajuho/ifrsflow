@@ -24,6 +24,7 @@ from ifrsflow.pipeline import IngestResult, find_company, ingest, stored_company
 from ifrsflow.pricefile import PriceFileError, read_price_rows, write_price_template
 from ifrsflow.prices import (
     CallCounter,
+    DailyLimitReached,
     Eodhd,
     PriceSourceError,
     api_key,
@@ -42,10 +43,19 @@ EXPECTED_ERRORS = (CompanyNotFoundError, LookupError, OSError, ConfigError, Sour
                    XlsxWriterException)
 
 
+def _is_down(exc: Exception) -> bool:
+    """The server does not answer, or answers that it has a problem of its own."""
+    if isinstance(exc, requests.HTTPError):
+        return exc.response is not None and exc.response.status_code >= 500
+    return isinstance(exc, (requests.ConnectionError, requests.Timeout))
+
+
 def _message(exc: Exception) -> str:
-    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
-        host = urlparse(exc.request.url).netloc if exc.request is not None else "the server"
-        return f"could not reach {host}; check your internet connection and try again"
+    if _is_down(exc):
+        request = getattr(exc, "request", None)
+        host = urlparse(request.url).netloc if request is not None else "the server"
+        return (f"could not reach {host}; the site may be down, or check your internet "
+                "connection. Try again later")
     return str(exc)
 
 
@@ -63,17 +73,80 @@ def _queries(args) -> list[str]:
 
 def cmd_fetch(args) -> int:
     queries = _queries(args)
+    if (args.symbol or args.currency) and len(queries) > 1:
+        sys.exit("error: --symbol and --currency are for one company at a time")
     con = init_db(args.db)
+    prices = None if args.no_prices else PriceStep(download=not args.offline)
     failed = 0
     for q in queries:
         try:
-            stored = stored_company(con, q)
-            _print_result(ingest(stored or find_company(q, args.offline), con,
-                                 offline=args.offline), args.show_failures)
+            company = _download(con, q, args.offline, args.show_failures)
         except EXPECTED_ERRORS as exc:
             print(f"error: {q}: {_message(exc)}", file=sys.stderr)
             failed += 1
+            continue
+        if prices:
+            prices.fill(con, company, q, symbol=args.symbol, currency=args.currency)
+    if prices:
+        prices.finish()
     return 1 if failed else 0
+
+
+def _download(con, query: str, offline: bool, show_failures: int = 0) -> Company:
+    """Download and store the company's figures; the company as stored. If the site is down,
+    the figures stored earlier will do."""
+    stored = stored_company(con, query)
+    try:
+        result = ingest(stored or find_company(query, offline), con, offline=offline)
+    except requests.RequestException as exc:
+        if not (stored and _is_down(exc)):
+            raise
+        print(f"{stored.name}: {_message(exc)}.\n  Going on with the figures stored earlier.",
+              file=sys.stderr)
+        return stored
+    _print_result(result, show_failures)
+    return stored_company(con, result.company.company_id)
+
+
+class PriceStep:
+    """Fills the prices files of the companies downloaded in this run. The figures are
+    stored already, so a missing price gives a note and not an error."""
+
+    def __init__(self, download: bool) -> None:
+        self.eodhd: Eodhd | None = None
+        self.stopped: Exception | None = None  # why no company gets prices any more
+        if download:
+            try:
+                self.eodhd = _eodhd()
+            except ConfigError as exc:
+                self.stopped = exc
+
+    def fill(self, con, company: Company, query: str, *, symbol: str | None = None,
+             currency: str | None = None, years: int = 10) -> None:
+        path = _price_path(company)
+        try:
+            if self.eodhd and not self.stopped:
+                _fill_prices(con, company, path, self.eodhd, symbol, currency, years)
+        except DailyLimitReached as exc:
+            self.stopped = exc
+        except EXPECTED_ERRORS as exc:
+            print(f"  no prices: {_message(exc)}")
+            if "--symbol" in str(exc) or "--currency" in str(exc):
+                print(f'  like this: ifrsflow fetch "{query}" --symbol ... --currency ...')
+        if not path.exists():
+            _write_template(con, company, path, years)
+
+    def finish(self) -> None:
+        if self.eodhd:
+            _print_calls(self.eodhd)
+        if self.stopped:
+            print(f"prices not downloaded: {self.stopped}")
+
+
+def _write_template(con, company: Company, path: Path, years: int) -> None:
+    write_price_template(con, company, path, years=years)
+    print(f"wrote {path}: type in the share prices that are missing (closing price on each "
+          "fiscal year end, and a latest one)")
 
 
 def _print_result(res: IngestResult, show_failures: int) -> None:
@@ -130,15 +203,6 @@ def cmd_show(args) -> int:
     return 0
 
 
-def _get_company(con, query: str, offline: bool, refresh: bool = False) -> Company:
-    """The company as stored (with any ticker saved by `prices`), fetched first if new."""
-    company = stored_company(con, query)
-    if company is None or refresh:
-        result = ingest(company or find_company(query, offline), con, offline=offline)
-        company = stored_company(con, result.company.company_id)
-    return company
-
-
 _LETTERS = str.maketrans({"ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "ß": "ss", "ł": "l", "Ł": "L"})
 
 
@@ -163,14 +227,18 @@ def _price_path(company: Company) -> Path:
 
 def cmd_excel(args) -> int:
     con = init_db(args.db)
-    company = _get_company(con, args.query, args.offline, args.refresh)
+    company = stored_company(con, args.query)
+    if company is None or args.refresh:  # the same as `fetch`
+        company = _download(con, args.query, args.offline)
+        if not args.prices:
+            step = PriceStep(download=not args.offline)
+            step.fill(con, company, args.query, years=args.years)
+            step.finish()
     prices = args.prices or _price_path(company)
     if not prices.exists():
         if args.prices:
             raise FileNotFoundError(f"no prices file at {prices}")
-        write_price_template(con, company, prices, years=args.years)
-        print(f"wrote {prices}: fill in the share prices (closing price on each fiscal "
-              "year end, and a latest one), then run this again")
+        _write_template(con, company, prices, args.years)
     missing: dict[str, str] = {}
     path = export_company(con, company, args.out or Path("exports") / f"{_file_stem(company)}.xlsx",
                           years=args.years, prices_csv=prices, missing=missing)
@@ -197,18 +265,19 @@ def _print_missing(missing: dict[str, str]) -> None:
         print(f"  {label}: {text}")
 
 
-def cmd_prices(args) -> int:
-    key = api_key()  # before any download
-    con = init_db(args.db)
-    company = _get_company(con, args.query, args.offline)
-    path = args.prices or _price_path(company)
+def _eodhd() -> Eodhd:
+    return Eodhd(api_key(), counter=CallCounter(limit=daily_limit()))
+
+
+def _fill_prices(con, company: Company, path: Path, eodhd: Eodhd, symbol: str | None,
+                 currency: str | None, years: int) -> None:
+    """Fill the company's prices file from EODHD and print what was done."""
     previous = previous_listing(read_price_rows(path)[0]) if path.exists() else None
-    data = load_company(con, company.company_id, args.years)
-    eodhd = Eodhd(key, counter=CallCounter(limit=daily_limit()))
+    data = load_company(con, company.company_id, years)
     symbol, currency = resolve_symbol(
-        company, data.currency, eodhd, symbol=args.symbol, currency=args.currency,
+        company, data.currency, eodhd, symbol=symbol, currency=currency,
         form=latest_form(con, company.company_id), previous=previous)
-    upd = update_prices(con, company, path, eodhd, symbol, currency, years=args.years)
+    upd = update_prices(con, company, path, eodhd, symbol, currency, years=years)
     if not company.cik and symbol != company.ticker:  # shown as the Ticker on the Summary
         con.execute("UPDATE companies SET ticker = ? WHERE company_id = ?",
                     [symbol, company.company_id])
@@ -216,20 +285,27 @@ def cmd_prices(args) -> int:
     print(f"wrote {path} from EODHD {symbol}: filled {', '.join(upd.filled) or 'nothing'}")
     if upd.kept_manual:
         print(f"  kept prices entered by hand: {', '.join(upd.kept_manual)}")
-    for key, reason in upd.blank.items():
-        print(f"  left blank: {key} ({reason})")
+    for column, reason in upd.blank.items():
+        print(f"  left blank: {column} ({reason})")
     if upd.needs_fx:
         print(f"  fill in fx_rate (to {data.currency}) for: {', '.join(upd.needs_fx)}")
+
+
+def _print_calls(eodhd: Eodhd) -> None:
     counter = eodhd.counter
     label = "demo" if eodhd.token == "demo" else "key"
     print(f"EODHD calls: {counter.made} this run, {counter.used(label)} of "
           f"{counter.limit} today" + (" (demo token, not counted against the limit)"
                                       if label == "demo" else ""))
-    return 0
 
 
 def cmd_update_tickers(args) -> int:
     print(f"saved {download_ticker_file()}")
+    return 0
+
+
+def cmd_help(args) -> int:
+    _parser().print_help()
     return 0
 
 
@@ -249,14 +325,32 @@ def _date(text: str) -> date:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ifrsflow", description="Company annual reports to a database and Excel.")
+        prog="ifrsflow", description="Company annual reports to a database and Excel.",
+        epilog="`ifrsflow fetch --help` shows the options of fetch, and so on.")
+    parser.set_defaults(func=cmd_help)  # when no command is given
     parser.add_argument("--version", action="version", version=f"ifrsflow {version('ifrsflow')}")
     parser.add_argument("--db", default=DEFAULT_DB, help="DuckDB file (default: %(default)s)")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", title="commands", metavar="COMMAND")
     company_help = "company name, LEI, ISIN or US ticker"
 
+    fetch = sub.add_parser("fetch", help="download annual figures and fill the prices file "
+                                          "(prices need EODHD_API_KEY in .env)")
+    fetch.add_argument("query", nargs="*", help=company_help)
+    fetch.add_argument("--file", help="text file with one company per line (# comments)")
+    fetch.add_argument("--offline", action="store_true",
+                       help="rebuild from data/raw/ without network access")
+    fetch.add_argument("--no-prices", action="store_true",
+                       help="leave the prices file as it is (saves 2 EODHD calls per company)")
+    fetch.add_argument("--symbol", help="the share to use for prices, in EODHD format, e.g. "
+                                        "VOLV-B.ST (default: looked up, or the one used before)")
+    fetch.add_argument("--currency", help="trading currency of --symbol, e.g. CHF, or GBX for "
+                                          "pence (known for the US and Nordic exchanges)")
+    fetch.add_argument("--show-failures", type=int, default=5, metavar="N",
+                       help="print up to N failed checks per company")
+    fetch.set_defaults(func=cmd_fetch)
+
     xl = sub.add_parser("excel", help="write a company's Excel workbook with ratios and charts "
-                                      "(downloads the figures first if needed)")
+                                      "(does `fetch` first if the company is new)")
     xl.add_argument("query", help=company_help)
     xl.add_argument("--out", type=Path, help="output file (default: exports/<name>.xlsx)")
     xl.add_argument("--years", type=_positive, default=10, help="most recent N fiscal years")
@@ -265,27 +359,6 @@ def _parser() -> argparse.ArgumentParser:
     xl.add_argument("--prices", type=Path,
                     help="prices file (default: prices/<name>.csv, created to fill in if missing)")
     xl.set_defaults(func=cmd_excel)
-
-    pr = sub.add_parser("prices", help="fill the prices file with closing prices from EODHD "
-                                       "(EODHD_API_KEY in .env; prices entered by hand are kept)")
-    pr.add_argument("query", help=company_help)
-    pr.add_argument("--symbol", help="EODHD symbol to use, e.g. KNEBV.HE (default: looked up)")
-    pr.add_argument("--currency", help="trading currency of --symbol, e.g. CHF, or GBX for "
-                                       "pence (known for the US and Nordic exchanges)")
-    pr.add_argument("--years", type=_positive, default=10, help="most recent N fiscal years")
-    pr.add_argument("--prices", type=Path, help="prices file (default: prices/<name>.csv)")
-    pr.add_argument("--offline", action="store_true",
-                    help="use only downloaded reports if the company is not stored yet")
-    pr.set_defaults(func=cmd_prices)
-
-    fetch = sub.add_parser("fetch", help="download, store and check annual figures")
-    fetch.add_argument("query", nargs="*", help=company_help)
-    fetch.add_argument("--file", help="text file with one company per line (# comments)")
-    fetch.add_argument("--offline", action="store_true",
-                       help="rebuild from data/raw/ without network access")
-    fetch.add_argument("--show-failures", type=int, default=5, metavar="N",
-                       help="print up to N failed checks per company")
-    fetch.set_defaults(func=cmd_fetch)
 
     show = sub.add_parser("show", help="print a company's stored annual figures")
     show.add_argument("query", help=company_help)
@@ -296,6 +369,8 @@ def _parser() -> argparse.ArgumentParser:
 
     upd = sub.add_parser("update-tickers", help="download SEC's list of tickers again")
     upd.set_defaults(func=cmd_update_tickers)
+
+    sub.add_parser("help", help="show this list").set_defaults(func=cmd_help)
     return parser
 
 

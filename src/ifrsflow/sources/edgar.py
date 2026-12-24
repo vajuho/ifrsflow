@@ -5,7 +5,6 @@ tagged with the accession number and filing date it came from.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 import requests
@@ -13,9 +12,9 @@ import requests
 from ifrsflow.files import write_file
 from ifrsflow.http import HttpClient, default_client
 from ifrsflow.models import Company, RawFiling
+from ifrsflow.progress import waiting
 
 COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
-log = logging.getLogger(__name__)
 
 
 class EdgarSource:
@@ -35,10 +34,10 @@ class EdgarSource:
             if not path.exists():
                 raise FileNotFoundError(f"no downloaded EDGAR data at {path}")
         else:
-            log.info("downloading %s from SEC EDGAR", company.name)
             http = self._http or default_client()
             try:
-                resp = http.get(COMPANYFACTS_URL.format(cik=company.cik))
+                with waiting(f"downloading {company.name} from SEC EDGAR"):
+                    resp = http.get(COMPANYFACTS_URL.format(cik=company.cik))
             except requests.HTTPError as exc:
                 if exc.response is not None and exc.response.status_code == 404:
                     raise LookupError(f"SEC EDGAR has no figures for {company.name}") from None

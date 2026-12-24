@@ -1,6 +1,6 @@
 """Share prices from EOD Historical Data (EODHD) for the prices file.
 
-`ifrsflow prices <company>` fills prices/<ticker or name>.csv with the as-traded
+`ifrsflow fetch <company>` fills prices/<ticker or name>.csv with the as-traded
 closing price (EODHD's `close`, not `adjusted_close`) on each fiscal year end, and
 the latest close. Rules:
 
@@ -49,6 +49,7 @@ from ifrsflow.pricefile import (
     read_price_rows,
     write_price_rows,
 )
+from ifrsflow.progress import waiting
 
 EODHD_API = "https://eodhd.com/api"
 OPENFIGI_SEARCH = "https://api.openfigi.com/v3/search"
@@ -95,6 +96,10 @@ class PriceSourceError(RuntimeError):
     pass
 
 
+class DailyLimitReached(PriceSourceError):
+    pass
+
+
 def api_key() -> str:
     load_env()
     key = os.environ.get("EODHD_API_KEY", "").strip()
@@ -135,7 +140,7 @@ class CallCounter:
 
     def take(self, label: str = "key") -> None:
         if label == "key" and self.used(label) >= self.limit:
-            raise PriceSourceError(
+            raise DailyLimitReached(
                 f"EODHD daily limit reached ({self.limit} calls on {self.day}); try tomorrow")
         self._usage = {self.day: self._usage.get(self.day, {})}  # older days dropped
         self._usage[self.day][label] = self.used(label) + 1
@@ -450,8 +455,9 @@ def update_prices(con: duckdb.DuckDBPyConnection, company: Company, path: Path,
     year_ends = {fy: data.year_end[fy] for fy in data.years}
     start = min(year_ends.values()) - timedelta(days=MAX_GAP_DAYS)
     existing, delimiter = read_price_rows(path) if path.exists() else ([], ",")
-    closes = parse_closes(eodhd.eod(symbol, start, today))
-    splits = parse_splits(eodhd.splits(symbol))
+    with waiting(f"downloading prices of {symbol} from EODHD"):
+        closes = parse_closes(eodhd.eod(symbol, start, today))
+        splits = parse_splits(eodhd.splits(symbol))
     rows, upd = merge_prices(existing, year_ends, report_dates(con, company.company_id),
                              closes, splits, currency, data.currency, symbol, today, delimiter)
     write_price_rows(path, rows, delimiter)

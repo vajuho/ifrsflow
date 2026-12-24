@@ -23,6 +23,7 @@ import requests
 from ifrsflow.files import write_file
 from ifrsflow.http import HttpClient, default_client
 from ifrsflow.models import Company, RawFiling, SourceDataError
+from ifrsflow.progress import waiting
 
 BASE_URL = "https://filings.xbrl.org"
 MIN_ANNUAL_DAYS, MAX_ANNUAL_DAYS = 350, 380  # a 52- or 53-week year is still a year
@@ -154,7 +155,8 @@ class EsefSource:
             return raw
 
         http = self._http or default_client()
-        filings = self._list_filings(http, company.lei)
+        with waiting(f"looking for reports by {company.name}", keep=False):
+            filings = self._list_filings(http, company.lei)
         if not filings:
             raise LookupError(f"filings.xbrl.org has no reports by {company.name} ({company.lei}). "
                               "If it is also listed in the US, try its US ticker")
@@ -185,9 +187,9 @@ class EsefSource:
         target = folder / f"{attrs['fxo_id']}.json"
         payload = _read(target)
         if payload is None:
-            log.info("downloading %s, report for %s", name, attrs["period_end"])
             try:
-                resp = http.get(BASE_URL + attrs["json_url"])
+                with waiting(f"downloading {name}, report for {attrs['period_end']}"):
+                    resp = http.get(BASE_URL + attrs["json_url"])
             except requests.HTTPError as exc:
                 if exc.response is None or exc.response.status_code != 404:
                     raise
