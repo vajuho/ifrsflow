@@ -17,5 +17,4 @@ data/processed/*
 .DS_Store
 exports/
 prices/
-# EODHD data may not be redistributed (personal use only)
-tests/fixtures/eodhd/
+.claude/

@@ -5,10 +5,10 @@ annual reports: income statement, balance sheet, cash flow, ratios and valuation
 to 10 years.
 
 ```bash
-ifrsflow excel KONE
+ifrsflow excel NVDA
 ```
 
-<img src="docs/summary.png" alt="Summary sheet of the KONE workbook: key figures and valuation" width="420">
+<img src="docs/summary.png" alt="Summary sheet of the NVIDIA workbook in Excel: key figures, valuation and charts" width="520">
 
 - **Real figures, with their source.** The numbers come from the machine-readable (XBRL)
   reports that companies file with the authorities. The workbook's Sources sheet names the
@@ -24,7 +24,8 @@ It covers US companies (from [SEC EDGAR](https://www.sec.gov/edgar)) and many Eu
 
 ### How close is it?
 
-KONE, financial year 2025, EUR million, against KONE's own year-end report:
+A check with another company: KONE, financial year 2025, EUR million, against KONE's own
+year-end report.
 
 | | Workbook | Published |
 |---|---:|---:|
@@ -33,7 +34,9 @@ KONE, financial year 2025, EUR million, against KONE's own year-end report:
 | Net debt, adjusted the way KONE does it | −694.4 | −699.8 |
 | Net gearing on that basis | −24.6% | −24.8% |
 
-The differences come from rounded EPS and from items KONE does not tag.
+KONE's return on equity includes minority owners' share of the profit; the workbook's is for
+KONE's own shareholders. The other differences come from rounded EPS and from items KONE does
+not tag.
 
 ## Install
 
@@ -55,17 +58,21 @@ SEC only. European companies work without this.
 
 Run the commands in the project folder: downloads, prices and workbooks are saved there.
 
-**1. Make the workbook.**
+The example is KONE, because European companies need no contact address.
+
+**1. Get the data.**
 
 ```bash
-ifrsflow excel KONE
+ifrsflow fetch KONE
 ```
 
-This downloads the reports, which can take a few minutes the first time, and writes
-`exports/KONE_OYJ.xlsx`. It also creates `prices/KONE_OYJ.csv`.
+This downloads the reports, which can take a few minutes the first time, and makes a file for
+the share prices, `prices/KONE_OYJ.csv`. With a free [EODHD](https://eodhd.com) key in `.env`
+it also fills in the prices it can get
+([how](docs/methodology.md#from-eodhd)).
 
-**2. Add share prices**, if you want P/E, market cap and the other valuation figures. Share
-prices are not in annual reports. Fill in `prices/KONE_OYJ.csv` by hand:
+**2. Type in the prices that are missing**, if you want P/E, market cap and the other
+valuation figures. Share prices are not in annual reports.
 
 | fiscal_year | fiscal_year_end | price | currency | source | retrieved |
 |---|---|---|---|---|---|
@@ -75,28 +82,32 @@ prices are not in annual reports. Fill in `prices/KONE_OYJ.csv` by hand:
 The file has two more columns, `fx_rate` and `split_since_report`, which can usually stay
 empty ([when to use them](docs/methodology.md#share-prices)).
 
-Or let `ifrsflow prices KONE` fill it from [EODHD](https://eodhd.com) (needs a free key in
-`.env`, see
-[prices](docs/methodology.md#from-eodhd)). Then run step 1 again.
+**3. Make the workbook.** It is saved as `exports/KONE_OYJ.xlsx`.
+
+```bash
+ifrsflow excel KONE
+```
+
+Run this again whenever you change the prices file.
 
 **Which name to use.** A company name, US ticker, LEI or ISIN:
 
 ```bash
-ifrsflow excel AAPL                    # US ticker
-ifrsflow excel "Novo Nordisk"          # name; if several match, you get a list
-ifrsflow excel 549300A0JPRWG1KI7U06    # LEI, the company's international ID (Nokia)
-ifrsflow excel DK0062498333            # ISIN (Novo Nordisk); not all are known
+ifrsflow fetch AAPL                    # US ticker
+ifrsflow fetch "Novo Nordisk"          # name; if several match, you get a list
+ifrsflow fetch 549300A0JPRWG1KI7U06    # LEI, the company's international ID (Nokia)
+ifrsflow fetch DK0062498333            # ISIN (Novo Nordisk); not all are known
 ```
 
 **All commands**
 
 | Command | What it does |
 |---|---|
-| `ifrsflow excel COMPANY` | Writes the workbook. `--refresh` downloads new reports first, `--years 5` limits the years |
-| `ifrsflow prices COMPANY` | Fills the prices file from EODHD. Prices you typed are not changed, if their source is not EODHD |
+| `ifrsflow fetch COMPANY ...` | Downloads the figures and makes or updates the prices file. Prices you typed are not changed, if their source is not EODHD. `--file companies.txt` reads a list, `--no-prices` leaves the prices file alone |
+| `ifrsflow excel COMPANY` | Writes the workbook. A new company is fetched first. `--refresh` fetches again, `--years 5` limits the years |
 | `ifrsflow show COMPANY` | Prints the stored figures. `--as-of 2024-01-01` shows what was known on that day |
-| `ifrsflow fetch COMPANY ...` | Only downloads and stores. `--file companies.txt` reads a list |
 | `ifrsflow update-tickers` | Downloads SEC's list of tickers again |
+| `ifrsflow help` | Shows this list; so does `ifrsflow` alone |
 
 Add `--help` to any command for its options.
 
@@ -117,6 +128,8 @@ Add `--help` to any command for its options.
 - **Some companies have gaps.** Companies choose their own tags. Volvo, Neste and Ahold
   Delhaize, for example, tag their debt so that the total cannot be read reliably, so their
   debt, net debt and EV are blank.
+- **Companies change old figures.** When a later report corrects a year, the workbook uses the
+  corrected figure. The Ratios sheet says which years are then not comparable.
 - **Net debt is debt minus cash for every company**, so that companies can be compared. Many
   publish a figure of their own; a separate row adjusts for pensions and deposits.
 - **Dividend yield is often blank** for European companies, KONE included, because many do
@@ -152,6 +165,7 @@ companies that do not tag them, and more home exchanges for price lookup.
 This is a learning project, not investment advice. Check a figure against the company's
 report before relying on it.
 
-No licence is granted: the code is public to read, but all rights are reserved. The reports
-and prices belong to their sources and follow their terms. EODHD's prices are for personal
-use and may not be passed on, so do not publish a workbook that contains them.
+You may download, run and change the program for your own personal use and learning. It has no
+open-source licence, so please ask before publishing or selling it or anything built on it.
+The reports and prices belong to their sources and follow their terms. EODHD's prices are for
+personal use and may not be passed on, so do not publish a workbook that contains them.

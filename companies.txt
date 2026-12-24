@@ -1,4 +1,4 @@
-# Default watchlist: ifrsflow fetch --file companies.txt
+# Example list. To download all of these: ifrsflow fetch --file companies.txt
 # US (SEC EDGAR, by ticker)
 AAPL
 MSFT

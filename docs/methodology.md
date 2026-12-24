@@ -29,7 +29,11 @@ A fiscal year is named after the calendar year it ends in; one ending on January
 to the year before.
 
 **Restatements.** Every report is stored as its own version. The workbook uses the most
-recent annual report that shows a year, so restated figures replace the original ones.
+recent annual report that shows a year, so restated figures replace the original ones. A
+company usually corrects only one or two earlier years. Johnson & Johnson, for example,
+lowered its 2021 revenue by 16% after separating its consumer business, but not its 2020
+revenue, so growth from 2020 to 2021 means little. Changes of more than 2% are noted on the
+Ratios and Sources sheets.
 Per-share figures, share counts and debt are exceptions, explained below.
 
 **Filled-in values.** Only when they follow from other reported figures, always with a note
@@ -38,7 +42,6 @@ on the Sources sheet:
 - *Gross profit* = revenue − cost of revenue, for companies using US GAAP. IFRS companies
   with a comparable figure report it themselves.
 - *Total liabilities* = total liabilities and equity − equity.
-
 - *Equity of owners of the parent* = total equity − non-controlling interests, or the other
   way round, if only one is tagged.
 - *Share count* = net income / diluted EPS, if no count is tagged. This is the
@@ -48,6 +51,10 @@ on the Sources sheet:
 - *Interest expense* = all finance costs, if interest is not tagged separately. They can
   include exchange losses. Companies also differ in whether interest on leases is included,
   so compare interest coverage between companies with care.
+
+**EBITDA** = operating income + depreciation and amortisation. Some companies, such as Equinor,
+Neste and Novo Nordisk, tag only a figure that includes write-downs. The Sources sheet says so
+when that is the case.
 
 **Blank ratios.** A ratio is blank if an input is missing, or if it would divide by zero or
 by a negative number: a P/E of a loss or a return on negative equity means nothing. The
@@ -64,6 +71,8 @@ rules are in [debt.py](../src/ifrsflow/debt.py):
   the Sources sheet notes the amount otherwise.
 - If a company tags no borrowings, its financial liabilities are used instead. KONE reports
   its loans that way.
+- SEC filings can tag a total twice, exactly in the balance sheet and rounded in the notes
+  ("$2.6 billion"). The exact figure is used.
 - **The total is left blank** when part of it seems to be missing: when debt worth more than
   5% of the total has a tag the program does not know, when only bonds are tagged, when
   leases appear to be hidden in other liabilities, or when long-term debt is tagged in other
@@ -80,7 +89,7 @@ Totals compared with the companies' own reports (millions):
 |---|---:|---:|---|
 | H&M 2025, SEK | 77,547 | 77,936 | published figure includes pensions of 389 |
 | Kesko 2025, EUR | 3,572.7 | 3,572.6 | |
-| Johnson & Johnson 2025, USD | 47,938 | 47,933 | |
+| Johnson & Johnson 2025, USD | 47,933 | 47,933 | |
 | Coca-Cola 2024, USD | 44,522 | 44,522 | |
 | KONE 2024, EUR, adjusted net debt | −827.0 | −831.2 | a loan receivable of 4.4 is not tagged |
 
@@ -113,7 +122,8 @@ A file saved by Excel with Finnish settings (semicolons, decimal commas, dates s
 ### From EODHD
 
 Get a free key at [eodhd.com](https://eodhd.com), add it to `.env` as
-`EODHD_API_KEY`, and run `ifrsflow prices COMPANY`. The free plan has 20 calls a day and about
+`EODHD_API_KEY`, and run `ifrsflow fetch COMPANY`. It fills the prices file. Each company takes
+two calls, and one more if it is looked up by ISIN. The free plan has 20 calls a day and about
 one year of prices, so older years usually have to be typed in.
 
 - A price whose source is not EODHD counts as yours and is never changed. If you correct a
