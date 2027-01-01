@@ -1,4 +1,3 @@
-"""Prices from EODHD and the prices file. All prices and listings here are invented."""
 from __future__ import annotations
 
 from datetime import date

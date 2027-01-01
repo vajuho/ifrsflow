@@ -1,23 +1,15 @@
-"""DuckDB storage.
-
-Every filing keeps its own version of each figure (including restated prior
-years), so the data can be queried two ways:
-
-* ``financials_latest``: the most recently filed value for each period. A value
-  tagged with a substitute (``normalize.SUBSTITUTE_TAGS``) counts only when no filing
-  reports that period with a proper tag.
-* ``financials_as_of(DATE '2020-06-30')``: only what had been filed by that date
-  (point-in-time, no look-ahead bias).
-"""
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 
 import duckdb
 
+from ifrsflow.facts import fiscal_year
+from ifrsflow.ltm import LastTwelveMonths
 from ifrsflow.models import Company
-from ifrsflow.normalize import SUBSTITUTE_TAGS, fiscal_year
+from ifrsflow.tags import SUBSTITUTE_TAGS
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -61,6 +53,37 @@ CREATE TABLE IF NOT EXISTS validation_results (
     detail VARCHAR,
     PRIMARY KEY (filing_id, period_end, check_name)
 );
+
+-- the parts of the last twelve months' figures, see ltm.py; replaced at every download
+CREATE TABLE IF NOT EXISTS ltm_figures (
+    company_id VARCHAR NOT NULL REFERENCES companies(company_id),
+    period VARCHAR NOT NULL,        -- 'LTM' | 'LTM-1' | 'LTM-5', one and five years earlier
+    part VARCHAR NOT NULL,          -- 'year' | 'minus' | 'plus' | 'newest'
+    item VARCHAR NOT NULL,
+    value DOUBLE NOT NULL,          -- as reported
+    split DOUBLE NOT NULL,          -- divide by this to get today's share basis
+    unit VARCHAR NOT NULL,
+    source_tag VARCHAR NOT NULL,
+    period_start DATE,
+    period_end DATE NOT NULL,
+    filing_id VARCHAR NOT NULL,
+    form VARCHAR,
+    filed_date DATE NOT NULL,
+    PRIMARY KEY (company_id, period, part, item)
+);
+
+-- one row per company: when its reports and its prices were last downloaded, and what was
+-- found out about its interim reports, see ltm.LastTwelveMonths
+CREATE TABLE IF NOT EXISTS updates (
+    company_id VARCHAR PRIMARY KEY,
+    reports_on DATE,
+    prices_on DATE,
+    ltm_split DOUBLE,               -- NULL: unclear
+    ltm_problem VARCHAR,
+    ltm_notes VARCHAR               -- one per line
+);
+ALTER TABLE updates ADD COLUMN IF NOT EXISTS has_interim BOOLEAN;  -- NULL: not known yet
+ALTER TABLE updates ADD COLUMN IF NOT EXISTS newer_report VARCHAR;
 
 CREATE OR REPLACE VIEW financials_versions AS
 SELECT fl.company_id, f.fiscal_year, f.period_end, f.statement, f.item, f.value,
@@ -112,10 +135,8 @@ def upsert_company(con: duckdb.DuckDBPyConnection, company: Company) -> None:
     )
 
 
+# Replaces everything stored for the same companies, so that no old items or filings are left
 def upsert_rows(con: duckdb.DuckDBPyConnection, rows: list[dict]) -> None:
-    """Store normalized rows, replacing the figures previously stored for the
-    same companies, so re-running never duplicates and items or filings that a
-    re-normalization no longer produces do not linger."""
     if not rows:
         return
     filings = {
@@ -152,11 +173,54 @@ def upsert_rows(con: duckdb.DuckDBPyConnection, rows: list[dict]) -> None:
         raise
 
 
+LTM_COLUMNS = ("company_id", "period", "part", "item", "value", "split", "unit", "source_tag",
+               "period_start", "period_end", "filing_id", "form", "filed_date")
+
+
+def replace_ltm(con: duckdb.DuckDBPyConnection, company_id: str, new: LastTwelveMonths) -> None:
+    con.execute("BEGIN")
+    try:
+        con.execute("DELETE FROM ltm_figures WHERE company_id = ?", [company_id])
+        if new.rows:
+            con.executemany(
+                f"INSERT INTO ltm_figures ({', '.join(LTM_COLUMNS)}) "
+                f"VALUES ({', '.join('?' * len(LTM_COLUMNS))})",
+                [[r[c] for c in LTM_COLUMNS] for r in new.rows])
+        con.execute(
+            "INSERT INTO updates (company_id, ltm_split, ltm_problem, ltm_notes, has_interim, "
+            "newer_report) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (company_id) DO UPDATE SET "
+            "ltm_split = excluded.ltm_split, ltm_problem = excluded.ltm_problem, "
+            "ltm_notes = excluded.ltm_notes, has_interim = excluded.has_interim, "
+            "newer_report = excluded.newer_report",
+            [company_id, new.split, new.problem, "\n".join(new.notes), new.has_interim,
+             new.newer_report])
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+
+
+# `what` is "reports" or "prices", and day None means that there are none
+def note_update(con: duckdb.DuckDBPyConnection, company_id: str, what: str,
+                day: date | None) -> None:
+    column = {"reports": "reports_on", "prices": "prices_on"}[what]
+    con.execute(f"INSERT INTO updates (company_id, {column}) VALUES (?, ?) "
+                f"ON CONFLICT (company_id) DO UPDATE SET {column} = excluded.{column}",
+                [company_id, day])
+
+
+# The days the reports and the prices were last downloaded
+def last_updates(con: duckdb.DuckDBPyConnection,
+                 company_id: str) -> tuple[date | None, date | None]:
+    row = con.execute("SELECT reports_on, prices_on FROM updates WHERE company_id = ?",
+                      [company_id]).fetchone()
+    return row or (None, None)
+
+
+# Each statement commits on its own, because DuckDB refuses to delete a row in the transaction that
+# deleted the rows referring to it
 def _drop_stale_filings(con: duckdb.DuckDBPyConnection, companies: set[str],
                         keep: list[str]) -> None:
-    """Delete the companies' filings that are not in ``keep``, with their figures
-    and checks. Each statement commits on its own: DuckDB refuses to delete a
-    referenced row in the transaction that deleted the rows referencing it."""
     stale = [(c, keep) for c in companies]
     where = "SELECT filing_id FROM filings WHERE company_id = ? AND NOT list_contains(?, filing_id)"
     con.executemany(f"DELETE FROM financials WHERE filing_id IN ({where})", stale)
@@ -169,10 +233,8 @@ def upsert_validation(con: duckdb.DuckDBPyConnection, results: list[dict]) -> No
     if not results:
         return
     con.executemany("DELETE FROM validation_results WHERE filing_id = ?",
-                    [(f,) for f in {r["filing_id"] for r in results}])
+                    [(filing_id,) for filing_id in {r["filing_id"] for r in results}])
     con.executemany(
         "INSERT INTO validation_results VALUES (?, ?, ?, ?, ?)",
         [(r["filing_id"], r["period_end"], r["check_name"], r["status"], r["detail"])
-         for r in results],
-    )
-
+         for r in results])

@@ -17,4 +17,5 @@ data/processed/*
 .DS_Store
 exports/
 prices/
+assumptions.csv
 .claude/

@@ -1,27 +1,46 @@
+from __future__ import annotations
+
 import re
 import zipfile
+from dataclasses import replace
 from datetime import date, datetime
 
 import pytest
+import test_ltm
 from conftest import edgar_fact
 from openpyxl import load_workbook
 
 from ifrsflow.company_data import load_company, split_step
-from ifrsflow.excel import _missing_inputs, export_company
+from ifrsflow.debt import DEBT_ITEMS
+from ifrsflow.excel import export_company
+from ifrsflow.facts import xbrl_json_facts
 from ifrsflow.models import Company
-from ifrsflow.normalize import annual_rows, normalize_edgar, xbrl_json_facts
+from ifrsflow.normalize import annual_rows, normalize_edgar
 from ifrsflow.pricefile import PriceFileError, load_prices, write_price_template
 from ifrsflow.ratios import RATIO_LIST, VALUATION_LIST
+from ifrsflow.sheets.gaps import missing_inputs
+from ifrsflow.sheets.statements import (
+    BALANCE_ROWS,
+    CASHFLOW_ROWS,
+    INCOME_ROWS,
+    item_names,
+)
 from ifrsflow.storage import init_db, upsert_company, upsert_rows
+from ifrsflow.tags import ITEMS
 from ifrsflow.workbook import SHEETS, Book
 from ifrsflow.xlformula import Evaluator, XLError
 
 A23, A24 = "0000000001-24-000001", "0000000001-25-000001"
 FILED23, FILED24 = "2024-02-15", "2025-02-14"
 
+PRICED = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
+FINNISH = {"Income statement": "Suomeksi", "Balance sheet": "Suomeksi", "Cash flow": "Suomeksi",
+           "Ratios": "Tunnusluku", "Valuation": "Tunnusluku", "DCF": "Suomeksi",
+           "Ratio definitions": "Tunnusluku"}  # sheet: the heading of its Finnish column
 
+
+# 2023 is in its own 10-K, and in the one for 2024 too if `restated23` is given
 def flow(val23, val24, *, restated23=None):
-    """Annual facts: 2023 in its own 10-K (and optionally as restated in the 2024 one)."""
     facts = [edgar_fact(val23, "2023-12-31", A23, FILED23, start="2023-01-01"),
              edgar_fact(val24, "2024-12-31", A24, FILED24, start="2024-01-01")]
     if restated23 is not None:
@@ -34,9 +53,9 @@ def balance(val23, val24):
             edgar_fact(val24, "2024-12-31", A24, FILED24)]
 
 
+# Two years of all statements, with a 4:1 share split in 2024. `override` replaces US-GAAP tags
+# (None removes one) and `ifrs` adds ifrs-full tags.
 def payload(ifrs=None, dei=None, **override):
-    """Two years of a full set of statements; a 4:1 share split in 2024.
-    `override` replaces US-GAAP tags (None removes one); `ifrs` adds ifrs-full tags."""
     usd = {
         "Revenues": flow(1000, 1200),
         "CostOfRevenue": flow(600, 700),
@@ -112,8 +131,11 @@ def test_layout(export):
     assert inc["D5"].value == 1200 / 1e6  # millions
     assert inc["A5"].font.name == "Calibri" and not wb["Summary"].sheet_view.showGridLines
     assert wb["Summary"]["C2"].border.bottom.style == "medium"
-    assert len(wb["Summary"]._charts) == 6
-    assert wb["Sources"]["F4"].value.startswith("us-gaap:")
+    sources = wb["Sources"]
+    assert sources["A2"].value.startswith("Test Corp: company id cik:1")
+    header = next(r[0].row for r in sources.iter_rows() if r[0].value == "Fiscal year")
+    assert all(sources.cell(r, 1).value.startswith("Note: ") for r in range(4, header - 1))
+    assert sources.cell(header + 1, 9).value.startswith("us-gaap:")
 
 
 def test_blank_results_are_text(tmp_path, export):
@@ -158,7 +180,7 @@ def test_ratios(export):
 def test_valuation_blank_without_prices(export):
     wb, values = export()
     v = rows(values["Valuation"])
-    for name in ("Share price (FY end)", "Market capitalisation", "P/E", "EV/EBITDA",
+    for name in ("Share price", "Market capitalisation", "P/E", "EV/EBITDA",
                  "Dividend yield"):
         assert all(c.value in ("", None) for c in v[name][2:]), name
     assert v["Net debt"][3].value == pytest.approx((635 - 150) / 1e6)
@@ -179,7 +201,7 @@ def test_valuation_with_prices(export):
     assert [c.value for c in wb["Valuation"][4]][4] == "Latest (2025-03-01)"
     assert v["P/E"][2].value in ("", None)  # no 2023 price
     summary = values["Summary"]
-    assert any(str(c.value).startswith("Price source: test") for c in summary["A"])
+    assert any("Price source: test" in str(c.value) for c in summary["A"])
 
 
 def test_foreign_price_needs_fx_rate(export):
@@ -205,7 +227,7 @@ def test_debt_blank_when_long_term_debt_missing_that_year(export):
     debt = rows(values["Balance sheet"])["Interest-bearing debt"]
     assert debt[2].value == pytest.approx((500 + 20) / 1e6)
     assert debt[3].value in ("", None)  # only commercial paper in 2024: would mislead
-    assert "no long-term borrowings are tagged this year" in missing_row(values)[1]
+    assert "no long-term borrowings are tagged, unlike at other dates" in missing_row(values)[1]
 
 
 def test_split_factor_snaps_to_split_ratio(export):
@@ -237,6 +259,7 @@ def test_price_file_formats(tmp_path, text):
 
 @pytest.mark.parametrize(("text", "message"), [
     ("fiscal_year,price\n2024,\"1,234.5\"\n", "not a number"),
+    ("fiscal_year,price,currency,source\nlatest,94,70,EUR,x\n", "decimal comma"),
     ("fiscal_year,price,retrieved\n2024,25,9/26/2025\n", "YYYY-MM-DD"),
     ("year,price\n2024,25\n", "missing column"),
     ("fiscal_year,price\nFY24,25\n", "fiscal_year"),
@@ -289,12 +312,11 @@ def test_evaluator_errors():
 def test_summary_shows_net_gearing_and_eps(export):
     prices = "fiscal_year,price,currency,source,retrieved\nlatest,30,USD,test,2025-03-01\n"
     _, values = export(prices)
-    summary = {r[0].value: r[1].value for r in values["Summary"].iter_rows(min_row=11)
+    summary = {r[0].value: r[1].value for r in values["Summary"].iter_rows(min_row=4)
                if r[0].value}
-    assert summary["Net gearing / Nettovelkaantumisaste"] == pytest.approx((635 - 150) / 1000)
-    assert "Gearing / Velkaantumisaste" not in summary
-    assert summary["Diluted EPS / Tulos/osake"] == 1.25
-    assert summary["P/E"] == pytest.approx(30 / 1.25)
+    assert summary["Net gearing"] == pytest.approx((635 - 150) / 1000)
+    assert summary["Diluted EPS"] == 1.25
+    assert summary["P/E (FY2024 earnings)"] == pytest.approx(30 / 1.25)
 
 
 def test_share_count_from_net_income_and_eps(export):
@@ -322,17 +344,15 @@ def test_price_template_round_trip(tmp_path, export):
         write_price_template(export.con, export.company, path)
 
 
+# KONE's Q4 2024 bulletin: 529,395,860 shares less 11,867,752 treasury shares, a price of EUR 47.00
+# and a market cap of EUR 24,324 million. With the average count it would be 24,300.
 def test_market_cap_uses_shares_outstanding_kone_2024(export):
-    """KONE's Q4 2024 bulletin: 529,395,860 shares less 11,867,752 treasury shares,
-    B share closing price EUR 47.00, market capitalisation EUR 24,324 million. The
-    weighted diluted count (net income 951.3 / EPS 1.84 = 517.0 million) gives 24,300,
-    so only the period-end basis matches the published figure."""
     prices = "fiscal_year,price,currency,source,retrieved\n2024,47.00,USD,test,2025-01-02\n"
     cover = [edgar_fact(517_528_108, "2025-01-31", A24, FILED24)]
     _, values = export(prices, shares=flow(515e6, 517.0e6),
                        dei={"EntityCommonStockSharesOutstanding": {"units": {"shares": cover}}})
     cf = rows(values["Cash flow"])
-    assert cf["Shares outstanding after year end (millions)"][3].value == \
+    assert cf["Shares outstanding (millions)"][3].value == \
         pytest.approx(517.528108)
     assert rows(values["Valuation"])["Market capitalisation"][3].value == \
         pytest.approx(24_324, abs=0.5)
@@ -357,8 +377,9 @@ def test_net_debt_and_adjusted_net_debt_kone_2024(export):
         ifrs={tag: balance(1, v * 1e6) for tag, v in KONE_2024.items()})
     bal, ratios = rows(values["Balance sheet"]), rows(values["Ratios"])
     assert bal["Interest-bearing debt"][3].value == pytest.approx(845.6)
-    assert bal["Net debt"][3].value == pytest.approx(845.6 - 576.0)
-    assert rows(values["Valuation"])["Net debt"][3].value == pytest.approx(845.6 - 576.0)
+    # deposits count as cash; only the pensions make the difference
+    assert bal["Net debt"][3].value == pytest.approx(845.6 - 576.0 - 1223.0)
+    assert rows(values["Valuation"])["Net debt"][3].value == pytest.approx(845.6 - 576.0 - 1223.0)
     adjusted = bal["Adjusted net debt"][3].value
     assert adjusted == pytest.approx(700.5 + 145.1 + 141.4 - 15.0 - 576.0 - 1223.0)  # -827.0
     # KONE also nets non-current loans receivable of 4.4 (note 5.4), which its filing
@@ -382,8 +403,11 @@ def test_us_filer_has_no_adjustments(export):
     _, values = export()
     bal = rows(values["Balance sheet"])
     assert bal["Net debt"][3].value == pytest.approx((550 + 60 + 25 - 150) / 1e6)
-    assert bal["Adjusted net debt"][3].value == bal["Net debt"][3].value
     assert not any("pension" in str(k) or "deposits" in str(k) for k in bal)
+    # it would repeat net debt in every column
+    assert "Adjusted net debt" not in bal
+    for sheet in ("Ratios", "Ratio definitions"):
+        assert not any("djusted net debt" in str(k) for k in rows(values[sheet]))
 
 
 def test_debt_formula_sums_the_components_shown(export):
@@ -452,9 +476,12 @@ def test_split_step(eps, after, expected):
 
 def missing_row(values):
     val = values["Valuation"]
-    row = next(r for r in val.iter_rows(min_row=5)
-               if r[0].value == "Missing inputs (why a value is blank)")
-    return [c.value or "" for c in row[2:]]
+    last = max(r[0].row for r in val.iter_rows() if r[0].value == "PEG")
+    label, _, *texts = (c.value or "" for c in val[last + 2])
+    assert (label == "Missing inputs (why a value is blank)") == any(
+        text for text, column in zip(texts, "CDEFGHIJKLM")
+        if not val.column_dimensions[column].hidden)
+    return texts
 
 
 def test_missing_inputs_name_what_is_blank(export):
@@ -463,7 +490,8 @@ def test_missing_inputs_name_what_is_blank(export):
     assert notes[0] == "no year-end share price"
     assert notes[2] == "no latest share price"
     summary = [c.value for c in values["Summary"]["A"] if isinstance(c.value, str)]
-    assert "Blank because: no latest share price" in summary
+    assert ("No latest share price: type it in the prices file and make the workbook again."
+            in summary)
 
 
 def test_missing_inputs_follow_the_data(export):
@@ -472,9 +500,10 @@ def test_missing_inputs_follow_the_data(export):
     _, values = export(prices, DepreciationDepletionAndAmortization=None,
                        eps=flow(4.0, -1.0, restated23=1.0))
     fy23, fy24, latest = missing_row(values)
-    assert fy23 == "no EBITDA: depreciation and amortisation not tagged in a known way (EV/EBITDA)"
-    assert fy24 == ("no FX rate for the EUR price; EPS ≤ 0 (P/E left blank); no EBITDA: "
-                    "depreciation and amortisation not tagged in a known way (EV/EBITDA)")
+    no_ebitda = "the program could not read depreciation from the report (EBITDA, EV/EBITDA)"
+    assert fy23 == no_ebitda
+    assert fy24 == f"no FX rate for the EUR price; EPS ≤ 0 (P/E left blank); {no_ebitda}"
+    assert no_ebitda in latest
     assert latest.startswith("EPS ≤ 0")
 
 
@@ -491,9 +520,6 @@ def test_nothing_missing_gives_no_note(export, tmp_path):
 
 
 def test_company_specific_debt_tag_is_named(tmp_path, xbrl_json_payload):
-    from datetime import date
-
-    from ifrsflow.normalize import annual_rows, xbrl_json_facts
     # Neste tags its borrowings only with its own concepts (ESEF annual report 2024)
     tag = "NES:NonCurrentPortionOfNonCurrentBondsIssuedLongtermBorrowingsAndNonCurrentLeaseLiabilities"
     xbrl_json_payload["facts"]["x1"] = {"value": "4362000000", "dimensions": {
@@ -516,24 +542,139 @@ def test_price_date_is_a_real_date(export):
     # TEXT(date, "yyyy-mm-dd") would show wrongly in a Finnish Excel ("vvvv-kk-pp")
     prices = "fiscal_year,price,currency,source,retrieved\nlatest,30,USD,test,2025-03-01\n"
     wb, values = export(prices)
-    assert rows(values["Summary"], 0)["Price date / Kurssipäivä"][1].value == datetime(2025, 3, 1)
+    assert rows(values["Summary"], 0)["Price date"][1].value == datetime(2025, 3, 1)
     assert not any("TEXT(" in str(c.value) for ws in wb for r in ws.iter_rows() for c in r)
 
 
-def test_charts_with_missing_parts_are_left_out(export):
+def test_finnish_is_only_in_its_own_column(export):
+    _, values = export(PRICED)
+    terms = {fi for _, _, fi, _ in [*INCOME_ROWS, *BALANCE_ROWS, *CASHFLOW_ROWS]}
+    terms |= {ratio.fi for ratio in [*RATIO_LIST, *VALUATION_LIST]}
+    terms -= {"", *(ratio.en for ratio in [*RATIO_LIST, *VALUATION_LIST])}
+    for sheet in values:
+        headings = [c.value for c in sheet[4]]
+        if sheet.title in FINNISH:
+            assert headings[1] == FINNISH[sheet.title]
+        own = {2, 4} if sheet.title == "Ratio definitions" else {2} if sheet.title in FINNISH else {}
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.column not in own:
+                    text = cell.value
+                    assert not set(text) & set("äöÄÖ") and text not in {"Suomeksi", *terms}, (
+                        sheet.title, cell.coordinate, text)
+
+
+def test_every_statement_row_keeps_its_finnish_term(export):
+    _, values = export()
+    for sheet, table in (("Income statement", INCOME_ROWS), ("Balance sheet", BALANCE_ROWS),
+                         ("Cash flow", CASHFLOW_ROWS)):
+        shown = {r[0].value: r[1].value for r in values[sheet].iter_rows(min_row=5)}
+        expected = {en: fi or None for _, en, fi, _ in table if en in shown}
+        assert expected == {en: shown[en] for en in expected} and len(expected) > 8
+    for sheet, ratios in (("Ratios", RATIO_LIST), ("Valuation", VALUATION_LIST)):
+        shown = {r[0].value: r[1].value for r in values[sheet].iter_rows(min_row=5)}
+        assert all(shown[x.en] == (x.fi or None) for x in ratios if x.en in shown)
+
+
+def test_only_warnings_are_red(export):
+    wb, _ = export(PRICED)
+    formats = {c.number_format for ws in wb for r in ws.iter_rows() for c in r}
+    assert not [f for f in formats if "[" in f]
+
+
+def test_the_sources_sheet_has_readable_names(export):
+    _, values = export()
+    sheet = values["Sources"]
+    header = next(r for r in sheet.iter_rows() if r[0].value == "Fiscal year")
+    assert [c.value for c in header] == ["Fiscal year", "Period end", "Item", "Value", "Unit",
+                                         "Filing", "Form", "Filed", "XBRL tag"]
+    items = {sheet.cell(r, 3).value for r in range(header[0].row + 1, sheet.max_row + 1)} - {None}
+    assert {"Cost of revenue", "Diluted EPS as shown in next year's report",
+            "Diluted shares"} <= items
+    assert not [i for i in items if "_" in i]
+    named = item_names()
+    assert not [item for item in [*ITEMS, *DEBT_ITEMS] if item not in named]
+
+
+def test_the_split_rows_are_folded_but_drawn(export, tmp_path):
     wb, _ = export()
-    complete = len(wb["Summary"]._charts)
-    wb, _ = export(AssetsCurrent=None)  # as in a bank's balance sheet
-    assert len(wb["Summary"]._charts) == complete - 1
+    sheet = wb["Cash flow"]
+    folded = {r[0].value for r in sheet.iter_rows(min_row=5)
+              if sheet.row_dimensions[r[0].row].hidden}
+    assert folded == {"Diluted EPS as shown in next year's report",
+                      "Share split before next year's report",
+                      "Share-split factor (today's shares per share then)",
+                      "Period as written in the charts"}
+    with zipfile.ZipFile(tmp_path / "t.xlsx") as z:  # Excel leaves out hidden cells if it is there
+        assert not [n for n in z.namelist() if "charts/chart" in n and b"plotVisOnly" in z.read(n)]
 
 
-PRICED = "fiscal_year,price,currency,source,retrieved\n2024,25,USD,test,2025-01-02\n"
+def test_rows_that_are_blank_in_every_column_are_named(export):
+    _, values = export(OperatingIncomeLoss=None)
+    def note(sheet):
+        return next((c.value for c in values[sheet]["A"]
+                     if str(c.value).startswith("Blank in every column")), None)
+
+    assert note("Income statement") == (
+        "Blank in every column (the reports have no figure that the program can use): "
+        "Operating income (EBIT), EBITDA.")
+    assert "Operating margin" in note("Ratios") and note("Balance sheet") is None
 
 
+def test_all_figures_without_operating_income_are_listed(export):
+    _, values = export(PRICED + "latest,30,USD,t,2025-03-01\n", OperatingIncomeLoss=None)
+    _, fy24, latest = missing_row(values)
+    assert fy24 == latest == ("the program could not read operating income from the report (EBITDA, EV/EBITDA, EV/EBIT, "
+                              "operating margin, interest coverage)")
+    summary = values["Summary"]
+    assert [r[3].value for r in summary.iter_rows()].count("No data") == 4
+    notes = [c.value for c in summary["A"]]
+    assert "Blank because: the program could not read operating income from the report (EBITDA, EV/EBITDA)." in notes
+    assert ("A flag is a reason to look closer, not a verdict. No data = this check could not be "
+            "done.") in notes
+
+
+def test_blank_roi_has_a_reason(export):
+    _, values = export(InterestExpense=None)  # as Apple since 2024
+    assert missing_row(values)[2] == ("no latest share price; the program could not read interest expense from the report "
+                                      "(ROI, interest coverage)")
+
+
+def test_the_summary_starts_with_the_figures(export):
+    _, values = export()
+    assert [c.value for c in values["Summary"]["A"][:5]] == [
+        "Test Corp",
+        f"TEST  ·  Fiscal year 2024 to 2024-12-31  ·  10-K filed {FILED24}  ·  USD millions",
+        None, "Key figures FY2024", "Revenue"]
+
+
+def test_years_without_a_price_are_folded(export):
+    def folded(sheet):
+        # openpyxl keeps columns that look the same as one
+        return [c for d in sheet.column_dimensions.values() if d.hidden
+                for c in range(d.min, d.max + 1)]
+
+    wb, _ = export(PRICED)  # 2024 has a price, 2023 has not
+    sheet = wb["Valuation"]
+    assert folded(sheet) == [3] and sheet.column_dimensions["C"].outlineLevel == 1
+    assert sheet.column_dimensions["D"].collapsed  # the + button
+    assert "Years without a price are folded" in sheet["A2"].value
+    assert folded(export()[0]["Valuation"]) == [3, 4]  # never the latest one
+    wb, _ = export(PRICED + "2023,20,USD,test,2024-01-02\n")
+    assert folded(wb["Valuation"]) == [] and "folded" not in wb["Valuation"]["A2"].value
+
+
+def test_a_row_that_is_always_blank_is_left_out(export):
+    _, values = export(PRICED)  # no quarterly reports, so no dividend of the newest quarter
+    for sheet in ("Valuation", "Ratio definitions"):
+        assert not any(str(k).startswith("Dividend yield, newest") for k in rows(values[sheet]))
+    assert not any(str(k).startswith("LTM") for k in rows(values["Ratio definitions"]))
+
+
+# The 2024 figures of `payload`, worked out by hand. Debt 550 + 60 + 25 = 635, net debt 635 - 150 =
+# 485, EBITDA 260 + 50 = 310, FCF 280 - 80 = 200, market cap 25 x 160 = 4,000, EV 4,000 + 485 =
+# 4,485. In 2023: EBITDA 240, debt 570.
 def test_every_ratio_by_hand(export):
-    """2024 figures of `payload`, worked out by hand. Debt 550 + 60 + 25 = 635, net debt
-    635 - 150 = 485, EBITDA 260 + 50 = 310, FCF 280 - 80 = 200, market cap 25 x 160 = 4,000,
-    EV 4,000 + 485 = 4,485. In 2023: EBITDA 240, debt 570."""
     _, values = export(PRICED, shares=flow(37.5, 160))
     r, v = rows(values["Ratios"]), rows(values["Valuation"])
     expected = {
@@ -543,12 +684,12 @@ def test_every_ratio_by_hand(export):
         "Return on investment (ROI)": (248 + 12) / ((1000 + 635 + 800 + 570) / 2),
         "Current ratio": 500 / 400, "Quick ratio": 410 / 400, "Equity ratio": 1000 / 2400,
         "Debt ratio": 1400 / 2400, "Liabilities to equity": 1.4, "Net gearing": 0.485,
-        "Net gearing, adjusted net debt": 0.485, "Revenue growth": 0.2,
+        "Revenue growth": 0.2,
         "EBITDA growth": 310 / 240 - 1, "Net income growth": 200 / 150 - 1,
         "Total assets growth": 0.2,
     }
     valuation = {
-        "Share price (FY end)": 25, "Market capitalisation": 4000 / 1e6, "Net debt": 485 / 1e6,
+        "Share price": 25, "Market capitalisation": 4000 / 1e6, "Net debt": 485 / 1e6,
         "Enterprise value (EV)": 4485 / 1e6, "Diluted EPS": 1.25, "P/E": 20, "P/B": 4,
         "P/S": 4000 / 1200, "EV/EBITDA": 4485 / 310, "EV/EBIT": 4485 / 260,
         "EV/Sales": 4485 / 1200, "Earnings yield": 0.05, "Dividend yield": 0.01,
@@ -559,8 +700,10 @@ def test_every_ratio_by_hand(export):
     for table, wanted in ((r, expected), (v, valuation)):
         for name, value in wanted.items():
             assert table[name][3].value == pytest.approx(value), name
-    # nothing is left out of this test but the five-year figures, tested below
-    tested = {*expected, *valuation, "EPS CAGR (5 years)", "PEG"}
+    # nothing is left out of this test but the five-year figures, tested below, the adjusted
+    # net debt, tested with KONE, and the newest quarter's dividend, in test_ltm.py
+    tested = {*expected, *valuation, "EPS CAGR (5 years)", "PEG",
+              "Net gearing, adjusted net debt", "Dividend yield, newest quarter × 4"}
     assert {ratio.en for ratio in [*RATIO_LIST, *VALUATION_LIST]} == tested
 
 
@@ -624,8 +767,9 @@ def test_long_text_in_a_formula_is_shortened(export):
     book = Book.__new__(Book)
     book.rows = {s: {} for s in SHEETS}
     book.rows["Market data"]["2024"] = 6
-    ctx = type("C", (), {"r": staticmethod(lambda key: "A1")})
-    formula = _missing_inputs(book, data, ctx, "2024", 2024)
+    ctx = type("C", (), {"r": staticmethod(lambda key: "A1"), "buybacks_unknown": True,
+                         "common_equity": staticmethod(lambda: "A1")})
+    formula = missing_inputs(book, data, ctx, "2024", 2024)
     assert max(len(text) for text in re.findall(r'"([^"]*)"', formula)) <= 255
 
 
@@ -651,8 +795,8 @@ def test_text_that_looks_like_a_formula(export):
     assert market[2024][4].value == "=foo bar" and market["Latest"][4].value == "{=1+1}"
 
 
+# The report for 2024 changes the revenue of 2023, and of 2022 if asked
 def restated_company(change_first_year):
-    """Revenue of 2022-2024, where the report for 2024 changes 2023, and 2022 if asked."""
     own = [edgar_fact(v, f"{y}-12-31", f"0000000001-{y - 1999}-000001", f"{y + 1}-02-01",
                       start=f"{y}-01-01") for y, v in ((2022, 1000), (2023, 1100), (2024, 900))]
     later = [edgar_fact(v, f"{y}-12-31", "0000000001-25-000001", "2025-02-01",
@@ -684,3 +828,69 @@ def test_years_restated_alike_stay_comparable():
 def test_nothing_restated_gives_no_note(export):
     export()
     assert load_company(export.con, "cik:1", 10).restated == []
+
+
+interim_workbook = test_ltm.workbook  # a company with a 10-Q after its last annual report
+
+
+def change_interim(monkeypatch, **changed):
+    original = test_ltm.last_twelve_months
+    monkeypatch.setattr(test_ltm, "last_twelve_months",
+                        lambda *args: replace(original(*args), **changed))
+
+
+@pytest.mark.parametrize(("price_date", "used"), [
+    ("2024-11-01", True), ("2024-12-01", True),  # the 10-Q with the new shares: 2024-11-01
+    ("2024-10-31", False), ("", False)])
+def test_a_price_from_before_the_split_is_not_used(interim_workbook, price_date, used):
+    wb = interim_workbook(test_ltm.payload(split=10), f"latest,3,USD,t,{price_date},")
+    pe = test_ltm.row(wb["Valuation"], "P/E")[4]
+    reason = ("the latest price may be from before the 10-for-1 share split: it needs a date of "
+              "2024-11-01 or later")
+    said = any(reason in str(c.value) for c in wb["Summary"]["A"])
+    assert (pe == pytest.approx(30 / 1.8) and not said) if used else (pe in ("", None) and said)
+    assert "no latest share price" not in str([c.value for c in wb["Summary"]["A"]])
+
+
+def test_a_typed_split_is_not_used_when_the_reports_are_unclear(interim_workbook, monkeypatch):
+    change_interim(monkeypatch, split=None)
+    wb = interim_workbook(test_ltm.payload(), "latest,3,USD,t,2024-12-01,10")
+    assert test_ltm.row(wb["Valuation"], "P/E")[4] in ("", None)
+    assert any("the reports do not show whether they already count the split typed on the Market "
+               "data sheet" in str(c.value) for c in wb["Summary"]["A"])
+    wb = interim_workbook(test_ltm.payload(), "latest,30,USD,t,2024-12-01,")  # nothing typed
+    assert test_ltm.row(wb["Valuation"], "P/E")[4] == pytest.approx(30 / 1.8)
+
+
+# Each period has a column of its own on the Last 12 months sheet
+def test_the_months_five_years_ago_without_last_years(interim_workbook, monkeypatch):
+    company = test_ltm.last_twelve_months(test_ltm.payload(), "cik:1")
+    rows = [{**r, "period": "LTM-5"} if r["period"] == test_ltm.PRIOR else r for r in company.rows]
+    change_interim(monkeypatch, rows=rows)
+    wb = interim_workbook(test_ltm.payload())
+    assert len([c for c in wb["Last 12 months"][4] if c.value]) == 9  # the item and two periods
+    assert test_ltm.row(wb["Income statement"], "Revenue")[4:6] == pytest.approx([1300, 1060])
+
+
+def test_a_price_in_another_currency_names_the_file(export, tmp_path):
+    _, values = export("fiscal_year,price,currency\nlatest,30,EUR\n")
+    note = next(c.value for c in values["Summary"]["A"] if "fx_rate" in str(c.value))
+    assert note.startswith("The latest price is in EUR, the report in USD: type the exchange rate "
+                           "(fx_rate, 1 EUR in USD) in ")
+    assert "prices.csv and make the workbook again." in note
+
+
+def test_net_debt_is_defined_once(export):
+    _, values = export()
+    names = [c.value for c in values["Ratio definitions"]["A"]]
+    assert names.count("Net debt") == 1
+
+
+def test_formulas_keep_to_the_limits_of_excel(export):
+    for prices in (None, PRICED + "latest,30,USD,t,2025-03-01\n"):
+        for sheet in export(prices, OperatingIncomeLoss=None)[0]:
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if isinstance(cell.value, str) and cell.value.startswith("="):
+                        assert "TEXT(" not in cell.value
+                        assert all(len(text) <= 255 for text in cell.value.split('"')[1::2])

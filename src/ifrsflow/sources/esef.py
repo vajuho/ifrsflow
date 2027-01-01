@@ -1,15 +1,3 @@
-"""European IFRS annual reports (ESEF) from filings.xbrl.org, which publishes
-each filing converted to xBRL-JSON.
-
-Raw layout:
-    data/raw/esef/<LEI>/index.json      filing metadata as returned by the API
-    data/raw/esef/<LEI>/<fxo_id>.json   one untouched xBRL-JSON per filing
-
-A period often has several filings: language versions, sometimes weeks apart, and
-interim reports. The metadata does not tell which are annual reports and can give the
-wrong period (Grieg Seafood's 2024 report is listed under 2025), so the period is read
-from the report itself.
-"""
 from __future__ import annotations
 
 import json
@@ -21,7 +9,7 @@ from pathlib import Path
 import requests
 
 from ifrsflow.files import write_file
-from ifrsflow.http import HttpClient, default_client
+from ifrsflow.http import HttpClient, default_client, is_not_found
 from ifrsflow.models import Company, RawFiling, SourceDataError
 from ifrsflow.progress import waiting
 
@@ -30,23 +18,20 @@ MIN_ANNUAL_DAYS, MAX_ANNUAL_DAYS = 350, 380  # a 52- or 53-week year is still a 
 log = logging.getLogger(__name__)
 
 
+# Period end -> its filings, the earliest first, then the one with fewest errors. Failed
+# conversions have no json_url.
 def candidates(filings: list[dict]) -> dict[str, list[dict]]:
-    """Listed period end -> its filings, the one to prefer first: the earliest filed, then
-    the one with fewest validation errors. Filings without an xBRL-JSON (failed
-    conversions) or without any date are left out."""
     usable = [f for f in filings if f["attributes"].get("json_url") and _stamp(f["attributes"])]
     usable.sort(key=lambda f: (filed_date(f["attributes"]), f["attributes"].get("error_count") or 0,
                                f["attributes"]["fxo_id"]))
-    out: dict[str, list[dict]] = defaultdict(list)
+    by_period: dict[str, list[dict]] = defaultdict(list)
     for f in usable:
-        out[f["attributes"]["period_end"]].append(f)
-    return dict(sorted(out.items()))
+        by_period[f["attributes"]["period_end"]].append(f)
+    return dict(sorted(by_period.items()))
 
 
+# The date filings.xbrl.org added the filing is never earlier than its publication
 def filed_date(attrs: dict) -> str:
-    """Publication date, else when filings.xbrl.org added the filing. The
-    fallback is never earlier than the real publication, so it cannot
-    introduce look-ahead bias."""
     return _stamp(attrs)[:10]
 
 
@@ -54,20 +39,17 @@ def _stamp(attrs: dict) -> str | None:
     return attrs.get("published") or attrs.get("date_added") or attrs.get("processed")
 
 
+# In xBRL-JSON a period ends at the next midnight: 2025-01-01T00:00:00 is the close of 2024-12-31
 def oim_date(stamp: str, is_end: bool) -> date:
-    """Parse an xBRL-JSON date. Ends and instants at midnight are exclusive:
-    2025-01-01T00:00:00 means the close of 2024-12-31."""
     day, _, clock = stamp.partition("T")
-    d = date.fromisoformat(day)
     if is_end and clock.startswith("00:00"):
-        return d - timedelta(days=1)
-    return d
+        return date.fromisoformat(day) - timedelta(days=1)
+    return date.fromisoformat(day)
 
 
+# The end of the fiscal year, or None for an interim report. Those can show a full year too, but
+# have many figures for a shorter period ending then or later.
 def annual_period(payload: dict) -> date | None:
-    """The end of the fiscal year the report covers, or None for an interim report.
-    Interim reports can show a full year too (the last 12 months, or Carlsberg's previous
-    year), but they also have many figures for a shorter period ending then or later."""
     annual: Counter[date] = Counter()
     shorter: Counter[date] = Counter()
     for fact in payload.get("facts", {}).values():
@@ -88,25 +70,22 @@ def annual_period(payload: dict) -> date | None:
     return None if shorter[last] > annual[last] or later > annual[last] / 10 else last
 
 
+# Tells from the date alone that a report need not be downloaded. Novo Nordisk lists 18 quarterly
+# reports among its annual ones.
 def _is_interim(period: str, annual: list[str], listed: list[str]) -> bool:
-    """Whether a report can be skipped by its date alone: it is not from the time of year
-    of a known annual report, and one from that time of year precedes it by under a year.
-    Novo Nordisk lists 18 quarterly reports among its annual ones."""
     def same_season(a: str, b: str) -> bool:
         days = abs((date.fromisoformat(a) - date.fromisoformat(b)).days) % 365
         return min(days, 365 - days) <= 20
 
     if not annual or any(same_season(period, a) for a in annual):
         return False
-    return any(same_season(p, a) and
-               0 < (date.fromisoformat(period) - date.fromisoformat(p)).days < MIN_ANNUAL_DAYS
+    return any(same_season(p, a)
+               and 0 < (date.fromisoformat(period) - date.fromisoformat(p)).days < MIN_ANNUAL_DAYS
                for p in listed for a in annual)
 
 
+# [(fiscal year end, metadata, content)], the preferred copy of each year
 def annual_reports(index: dict, folder: Path) -> list[tuple[date, dict, dict]]:
-    """The downloaded annual reports as (fiscal year end, metadata, content), one per year:
-    the preferred copy of each. Restated figures still arrive as comparatives in the next
-    year's report."""
     best: dict[date, tuple[dict, dict]] = {}
     skipped = set(index.get("skipped", []))  # not downloaded, on purpose
     for period, filings in candidates(index["filings"]).items():
@@ -125,8 +104,8 @@ def annual_reports(index: dict, folder: Path) -> list[tuple[date, dict, dict]]:
     return [(end, *best[end]) for end in sorted(best)]
 
 
+# None if the file is missing or damaged
 def _read(path: Path) -> dict | None:
-    """The report, or None if the file is missing or damaged."""
     try:
         payload = json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError):
@@ -180,10 +159,10 @@ class EsefSource:
         write_file(index_path, json.dumps(index, indent=1).encode())
         return raw
 
+    # Published filings do not change, so a file downloaded earlier is used. None if the site does
+    # not have it.
     @staticmethod
     def _report(http: HttpClient, attrs: dict, folder: Path, name: str) -> dict | None:
-        """One report: the file downloaded earlier (published filings do not change), else
-        a new download. None if the site does not have it."""
         target = folder / f"{attrs['fxo_id']}.json"
         payload = _read(target)
         if payload is None:
@@ -191,7 +170,7 @@ class EsefSource:
                 with waiting(f"downloading {name}, report for {attrs['period_end']}"):
                     resp = http.get(BASE_URL + attrs["json_url"])
             except requests.HTTPError as exc:
-                if exc.response is None or exc.response.status_code != 404:
+                if not is_not_found(exc):
                     raise
                 log.warning("filings.xbrl.org lists %s but does not have it", attrs["fxo_id"])
                 return None
@@ -203,16 +182,19 @@ class EsefSource:
     def _list_filings(http: HttpClient, lei: str) -> list[dict]:
         url = f"{BASE_URL}/api/entities/{lei}/filings"
         params = {"page[size]": 100}
-        out: list[dict] = []
-        while url:
+        filings: list[dict] = []
+        read = set()
+        while url and url not in read:
+            read.add(url)
             try:
                 data = http.get_json(url, params=params)
             except requests.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code == 404:
-                    return []
-                raise
-            out.extend(data["data"])
-            nxt = data.get("links", {}).get("next")
-            url = (nxt if nxt.startswith("http") else BASE_URL + nxt) if nxt else None
-            params = None
-        return out
+                if not is_not_found(exc):
+                    raise
+                return []
+            filings.extend(data["data"])
+            url = data.get("links", {}).get("next")
+            if url and not url.startswith("http"):
+                url = BASE_URL + url
+            params = None  # the next link has them
+        return filings

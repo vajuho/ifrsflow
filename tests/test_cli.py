@@ -1,18 +1,25 @@
+from __future__ import annotations
+
 import re
+from collections import Counter
+from datetime import date
+from types import SimpleNamespace
 
 import pytest
 import requests
 
 from ifrsflow import cli
+from ifrsflow.http import SlowServerError
 from ifrsflow.models import Company
 from ifrsflow.normalize import normalize_edgar
+from ifrsflow.pipeline import IngestResult
 from ifrsflow.prices import CallCounter, Eodhd, PriceSourceError
-from ifrsflow.storage import init_db, upsert_company, upsert_rows
+from ifrsflow.storage import init_db, note_update, upsert_company, upsert_rows
 
 
+# Runs a command in an empty folder where Test Corp is already stored
 @pytest.fixture
 def run(tmp_path, monkeypatch, capsys, edgar_payload):
-    """Runs a command in an empty folder where Test Corp is already stored."""
     monkeypatch.chdir(tmp_path)
     company = Company("cik:1", "Test Corp", ticker="TEST", cik="1", accounting_standard="US-GAAP")
     with init_db() as con:
@@ -63,9 +70,16 @@ def test_fetch_continues_after_an_error(run, tmp_path, monkeypatch):
     assert "error: Ørsted: could not reach api.gleif.org" in err and "error: Bærum:" in err
 
 
-class FakeEodhd(Eodhd):
-    """Counts calls like the real one, without the internet."""
+def test_a_slow_site_is_not_called_unreachable(run, monkeypatch):
+    def lookup(query, offline):
+        raise SlowServerError("filings.xbrl.org is very slow or overloaded: no answer in 180 seconds")
 
+    monkeypatch.setattr(cli, "find_company", lookup)
+    assert "error: KONE: filings.xbrl.org is very slow" in run("fetch", "KONE")[2]
+
+
+# Counts calls like the real one, without the internet
+class FakeEodhd(Eodhd):
     def __init__(self, limit=20, error=None):
         super().__init__("key", http=object(), counter=CallCounter(None, limit), raw_dir=None)
         self.error = error
@@ -79,7 +93,6 @@ class FakeEodhd(Eodhd):
 
 @pytest.fixture
 def fetch(run, monkeypatch):
-    """`fetch` for the stored company, with this EODHD."""
     monkeypatch.setattr(cli, "ingest", lambda company, con, offline: cli.IngestResult(
         company, "edgar", 2, 10))
 
@@ -133,13 +146,77 @@ def test_the_share_can_be_chosen_for_one_company(fetch):
     assert "one company at a time" in fetch(FakeEodhd(), "A", "B", "--symbol", "TST-B.ST")[0]
 
 
-def test_excel_gets_prices_only_when_it_downloads(fetch, run):
+def test_excel_downloads_once_a_day(fetch, run):
     eodhd = FakeEodhd()
     fetch(eodhd, "TEST", "--no-prices")
-    run("excel", "TEST")
+    run("excel", "TEST", "--offline")
     assert eodhd.counter.made == 0
-    code, out, _ = run("excel", "TEST", "--refresh")
+    with init_db() as con:
+        note_update(con, "cik:1", "reports", date.today())
+    code, out, _ = run("excel", "TEST")  # the reports are from today, the prices are not
     assert code == 0 and eodhd.counter.made == 2 and "saved" in out
+    run("excel", "TEST")
+    assert eodhd.counter.made == 2
+    run("excel", "TEST", "--refresh")
+    assert eodhd.counter.made == 4
+
+
+# Runs `excel` as if the reports had been downloaded on the given day
+@pytest.fixture
+def excel(run, monkeypatch):
+    eodhd = FakeEodhd()
+    monkeypatch.setattr(cli, "_eodhd", lambda: eodhd)
+    with init_db() as con:
+        note_update(con, "cik:1", "reports", date.today())
+
+    def go(*argv):
+        assert run("excel", "TEST", *argv)[0] == 0
+        return eodhd.counter.made
+    return go
+
+
+def test_a_workbook_of_one_year_does_not_leave_the_other_prices_out(excel, tmp_path):
+    assert excel("--years", "1") == 2
+    text = (tmp_path / "prices/TEST.csv").read_text()
+    assert "2023,2023-12-31" in text and "2024,2024-12-31,25" in text
+    assert excel() == 2  # everything is there already
+    assert excel("--years", "15") == 2  # there are only two years
+
+
+def test_prices_are_downloaded_again_when_years_are_missing(excel, tmp_path):
+    excel()
+    path = tmp_path / "prices/TEST.csv"
+    path.write_text("".join(line for line in path.read_text().splitlines(keepends=True)
+                            if not line.startswith("2023")))
+    assert excel() == 4 and "2023,2023-12-31" in path.read_text()
+    assert excel() == 4  # 2023 has no price, but it has been tried
+
+
+def test_a_deleted_prices_file_is_downloaded_again(excel, tmp_path):
+    excel()
+    path = tmp_path / "prices/TEST.csv"
+    path.unlink()
+    assert excel() == 4 and "2024,2024-12-31,25" in path.read_text()
+    path.unlink()
+    assert excel("--offline") == 4 and "25" not in path.read_text()  # an empty file to fill in
+    assert excel() == 6 and "2024,2024-12-31,25" in path.read_text()
+
+
+def test_excel_tries_the_prices_again_when_they_failed(fetch, run, monkeypatch):
+    out = fetch(FakeEodhd(limit=0), "TEST")[1]
+    assert "daily limit reached" in out
+    working = FakeEodhd()
+    monkeypatch.setattr(cli, "_eodhd", lambda: working)
+    assert "filled" in run("excel", "TEST")[1] and working.counter.made == 2
+
+
+def test_excel_says_when_the_figures_could_not_be_updated(run, monkeypatch):
+    def refuse(company, con, offline):
+        raise cli.ConfigError("SEC_USER_AGENT is not set")
+    monkeypatch.setattr(cli, "ingest", refuse)
+    code, out, err = run("excel", "TEST")
+    assert code == 0 and "saved" in out
+    assert "NOT updated: SEC_USER_AGENT is not set" in err
 
 
 def test_help_and_no_command_show_the_list(run):
@@ -174,3 +251,34 @@ def test_server_errors_count_as_down(status, down):
     response = requests.Response()
     response.status_code = status
     assert cli._is_down(requests.HTTPError(response=response)) == down
+
+
+def test_the_output_is_an_excel_file(run, tmp_path):
+    code, _, err = run("excel", "TEST", "--offline", "--out", "ko.pdf")
+    assert code == 2 and "'ko.pdf' must end in .xlsx" in err
+    assert run("excel", "TEST", "--offline", "--out", "ko")[0] == 0
+    assert (tmp_path / "ko.xlsx").exists()
+    assert "'abc' is not a number of years like 10" in run("excel", "TEST", "--years", "abc")[2]
+
+
+def test_failed_checks_are_explained(capsys):
+    result = IngestResult(Company("cik:1", "Test", ticker="T"), "edgar", filings=2, rows=3,
+                          checks=Counter({"pass": 5, "fail": 1}),
+                          failures=[{"check_name": "has_revenue", "filing_id": "a",
+                                     "period_end": "2024-12-31", "detail": None}])
+    cli._print_result(result, 0)
+    out = capsys.readouterr().out
+    assert "checks: 5 passed, 1 found a missing or inconsistent figure\n" in out and "The workbook is still made." in out
+    assert 'ifrsflow fetch "T" --offline --no-prices --show-failures 1' in out
+    cli._print_result(result, 5)
+    assert "To list what was found" not in capsys.readouterr().out
+
+
+def test_the_exchange_rate_is_explained_with_the_new_prices_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "write_price_template", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "note_update", lambda *args: None)
+    monkeypatch.setattr(cli, "load_company", lambda *args: SimpleNamespace(
+        currency="EUR", may_have_adrs=True))
+    cli._write_template(None, Company("cik:2", "ASML", cik="2"), tmp_path / "ASML.csv", 10)
+    out = capsys.readouterr().out
+    assert "fx_rate, 1 USD in EUR" in out and "shares_per_adr, 5 for TSMC" in out

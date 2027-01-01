@@ -1,15 +1,17 @@
-"""resolve -> pick source -> fetch raw -> normalize -> store -> validate"""
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 
 import duckdb
 
 from ifrsflow.http import ConfigError
+from ifrsflow.ltm import LastTwelveMonths, last_twelve_months
 from ifrsflow.models import Company
 from ifrsflow.normalize import detect_standard, normalize
 from ifrsflow.progress import waiting
@@ -27,7 +29,14 @@ from ifrsflow.resolver import (
 )
 from ifrsflow.sources import pick_source
 from ifrsflow.sources.base import Source
-from ifrsflow.storage import upsert_company, upsert_rows, upsert_validation
+from ifrsflow.sources.edgar import newer_report
+from ifrsflow.storage import (
+    note_update,
+    replace_ltm,
+    upsert_company,
+    upsert_rows,
+    upsert_validation,
+)
 from ifrsflow.validate import run_checks
 
 log = logging.getLogger(__name__)
@@ -44,8 +53,6 @@ class IngestResult:
 
 
 def stored_company(con: duckdb.DuckDBPyConnection, query: str) -> Company | None:
-    """The one company with stored figures that the query means: by ticker, LEI, ISIN, CIK
-    or name."""
     companies = [Company(*row) for row in con.execute(
         "SELECT * FROM companies WHERE company_id IN (SELECT company_id FROM filings)").fetchall()]
     key = query.strip().upper()
@@ -56,24 +63,25 @@ def stored_company(con: duckdb.DuckDBPyConnection, query: str) -> Company | None
     return hits[0] if len(hits) == 1 else None
 
 
+# SEC's ticker list needs SEC_USER_AGENT. Without it only European companies are found.
 def find_company(query: str, offline: bool = False, ticker_path: Path = DEFAULT_TICKER_FILE,
                  directory: Directory | None = None) -> Company:
-    """Look the company up. SEC's ticker list needs SEC_USER_AGENT; without it, only
-    European companies can be found."""
     if offline:
         directory = NoDirectory()
     ticker_map: dict = {}
+    notes: list[str] = []
     problem = None
     if Path(ticker_path).exists():
         ticker_map = load_ticker_map(ticker_path)
     elif not offline:
         try:
-            ticker_map = load_ticker_map(download_ticker_file(ticker_path))
+            with waiting("downloading SEC's list of companies", keep=False):
+                ticker_map = load_ticker_map(download_ticker_file(ticker_path))
         except ConfigError as exc:
             problem = exc
     try:
         with nullcontext() if offline else waiting(f"looking up {query}", keep=False):
-            company = resolve(query, ticker_map, directory)
+            company = resolve(query, ticker_map, directory, notes)
     except CompanyNotFoundError as exc:
         if offline:
             raise CompanyNotFoundError(f"{exc} (offline: only stored companies and SEC's "
@@ -83,6 +91,8 @@ def find_company(query: str, offline: bool = False, ticker_path: Path = DEFAULT_
                 f"{query!r} was not found among European companies (check the spelling), and US "
                 f"companies could not be searched: {problem}") from None
         raise
+    for note in notes:
+        log.warning(note)
     if problem:
         log.warning("US companies were not searched: SEC_USER_AGENT is missing from .env")
     return company
@@ -91,7 +101,8 @@ def find_company(query: str, offline: bool = False, ticker_path: Path = DEFAULT_
 def ingest(company: Company, con: duckdb.DuckDBPyConnection, *, offline: bool = False,
            sources: list[Source] | None = None) -> IngestResult:
     source = pick_source(company, sources)
-    rows = normalize(source.fetch(company, offline=offline))
+    raw = source.fetch(company, offline=offline)
+    rows = normalize(raw)
     if not rows:
         raise LookupError(f"{company.name} ({company.company_id}) has no annual-report figures "
                           f"in {source.name.upper()}")
@@ -99,6 +110,15 @@ def ingest(company: Company, con: duckdb.DuckDBPyConnection, *, offline: bool = 
 
     upsert_company(con, company)
     upsert_rows(con, rows)
+    # only SEC has interim reports in a form that can be read; ESEF is annual reports
+    ltm = LastTwelveMonths()
+    if raw.source == "edgar":
+        path = Path(raw.path)
+        ltm = last_twelve_months(json.loads(path.read_bytes()), company.company_id)
+        ltm.newer_report = newer_report(path)
+    replace_ltm(con, company.company_id, ltm)
+    if not offline:
+        note_update(con, company.company_id, "reports", date.today())
     results = run_checks(rows)
     upsert_validation(con, results)
 

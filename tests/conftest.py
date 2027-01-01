@@ -11,10 +11,24 @@ def edgar_fact(val, end, accn, filed, start=None, form="10-K"):
     return f
 
 
+# {chart title: (first row, first column, last row)}, counted from 1
+def chart_places(sheet):
+    return {"".join(run.t for run in chart.title.tx.rich.p[0].r):
+            (chart.anchor._from.row + 1, chart.anchor._from.col + 1,
+             chart.anchor.to.row + bool(chart.anchor.to.rowOff))
+            for chart in sheet._charts}
+
+
+# {chart title: the values of each series}, in the order the charts were placed
+def chart_ranges(sheet):
+    return {"".join(run.t for run in chart.title.tx.rich.p[0].r):
+            [s.val.numRef.f.replace("'", "").replace("$", "") for s in chart.series]
+            for chart in sheet._charts}
+
+
+# Two 10-Ks, of which the later one restates the revenue of 2023
 @pytest.fixture
 def edgar_payload():
-    """Two 10-Ks; the 2024 one restates 2023 revenue. Includes a quarter bundled
-    into the 10-K, a 10-Q, a share-count fact and a superseded revenue tag."""
     a23, a24 = "0000000001-24-000001", "0000000001-25-000001"
     return {
         "cik": 1,

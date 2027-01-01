@@ -1,12 +1,3 @@
-"""A small Excel formula evaluator.
-
-The workbook stores every formula together with its result, so file previews
-(Quick Look, phone viewers) show numbers without recalculating. This module
-computes those results. It covers what excel.py generates: numbers, strings,
-cell and range references, + - * / ^ & and comparisons, and the functions in
-FUNCTIONS. Empty cells behave as in Excel: 0 in arithmetic, "" in text,
-skipped by COUNT and AVERAGE.
-"""
 from __future__ import annotations
 
 import math
@@ -48,25 +39,25 @@ def _tokenize(text: str) -> list[tuple[str, str]]:
     return tokens
 
 
-# AST nodes are tuples: ("num", v) ("str", s) ("bool", b) ("ref", sheet, a1, b1|None)
-# ("call", name, args) ("neg", x) ("bin", op, a, b)
 _PRECEDENCE = {"=": 1, "<>": 1, "<": 1, ">": 1, "<=": 1, ">=": 1, "&": 2,
                "+": 3, "-": 3, "*": 4, "/": 4, "^": 5}
 
 
+# Builds a tree of tuples: ("num", v), ("str", s), ("bool", b), ("ref", sheet, first, last or None),
+# ("call", name, args), ("neg", node) and ("bin", operator, left, right)
 class _Parser:
     def __init__(self, tokens):
-        self.t, self.i = tokens, 0
+        self.tokens, self.pos = tokens, 0
 
     def peek(self):
-        return self.t[self.i] if self.i < len(self.t) else (None, None)
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else (None, None)
 
     def take(self, value=None):
-        tok = self.peek()
-        if value is not None and tok[1] != value:
-            raise ValueError(f"expected {value!r}, got {tok[1]!r}")
-        self.i += 1
-        return tok
+        token = self.peek()
+        if value is not None and token[1] != value:
+            raise ValueError(f"expected {value!r}, got {token[1]!r}")
+        self.pos += 1
+        return token
 
     def expr(self, min_prec=1):
         left = self.unary()
@@ -75,8 +66,7 @@ class _Parser:
             if kind != "op" or op not in _PRECEDENCE or _PRECEDENCE[op] < min_prec:
                 return left
             self.take()
-            # ^ is left-associative in Excel, like the others
-            right = self.expr(_PRECEDENCE[op] + 1)
+            right = self.expr(_PRECEDENCE[op] + 1)  # Excel reads 2^3^2 from left to right too
             left = ("bin", op, left, right)
 
     def unary(self):
@@ -119,9 +109,17 @@ class _Parser:
 def parse(formula: str):
     parser = _Parser(_tokenize(formula.lstrip("=")))
     node = parser.expr()
-    if parser.i != len(parser.t):
+    if parser.pos != len(parser.tokens):
         raise ValueError(f"trailing tokens in {formula!r}")
     return node
+
+
+# Excel stores a date as the number of days since this one
+_DAY_ZERO = date(1899, 12, 30)
+
+
+def day_number(day: date) -> int:
+    return (day - _DAY_ZERO).days
 
 
 def _num(v) -> float:
@@ -132,7 +130,7 @@ def _num(v) -> float:
     if isinstance(v, (int, float)):
         return float(v)
     if isinstance(v, date):
-        return float((v - date(1899, 12, 30)).days)
+        return float(day_number(v))
     try:
         return float(v)
     except (TypeError, ValueError):
@@ -178,8 +176,8 @@ def _flatten(args):
             yield a
 
 
+# Text and blanks inside references are skipped, as in Excel
 def _numbers(args):
-    """Numbers among the arguments; text and blanks inside references are skipped."""
     out = []
     for a in args:
         if isinstance(a, list):
@@ -193,17 +191,15 @@ def _numbers(args):
     return out
 
 
+# Excel rounds halves away from zero, on the decimal it shows
 def _half_up(x: float, digits: int) -> float:
-    """Excel rounds halves away from zero, on the decimal it displays."""
     return float(Decimal(f"{x:.15g}").quantize(Decimal(1).scaleb(-digits), ROUND_HALF_UP))
 
 
 def _text_fn(value, fmt):
     fmt = _text(fmt)
-    if isinstance(value, date) and fmt.lower() in ("yyyy-mm-dd", "yyyy-mm-dd;@"):
-        return value.isoformat()
     if fmt.lower() == "yyyy-mm-dd":
-        return (date(1899, 12, 30) + timedelta(days=int(_num(value)))).isoformat()
+        return (_DAY_ZERO + timedelta(days=int(_num(value)))).isoformat()
     decimals = len(fmt.split(".")[1]) if "." in fmt else 0
     n = _half_up(_num(value), decimals)
     return f"{n:,.{decimals}f}" if "," in fmt else f"{n:.{decimals}f}"
@@ -221,7 +217,6 @@ def _round(x, digits=0.0):
 
 
 def _count(*args):
-    """Counts numbers; text, blanks and errors inside references are skipped."""
     return float(sum(1 for v in _flatten(args) if _is_number(v)))
 
 
@@ -229,7 +224,7 @@ def _n(v):
     return _num(v) if _is_number(v) or isinstance(v, bool) else 0.0
 
 
-# reference arguments of these are read as ranges, so blanks and text are skipped
+# These skip the blanks and texts of a reference, so even a single cell is read as a range
 _RANGE_FUNCTIONS = {"SUM", "PRODUCT", "AVERAGE", "MAX", "MIN", "COUNT"}
 
 FUNCTIONS: dict[str, Callable] = {
@@ -250,10 +245,8 @@ FUNCTIONS: dict[str, Callable] = {
 }
 
 
+# `get(sheet, row, col)` gives the value of a cell, with any formula in it already calculated
 class Evaluator:
-    """Evaluates formulas against `get(sheet, row, col)`, which returns a cell's
-    value (formulas already resolved by the caller, e.g. recursively)."""
-
     def __init__(self, get: Callable[[str, int, int], object]) -> None:
         self.get = get
 
@@ -324,7 +317,6 @@ class Evaluator:
         raise ValueError(f"bad node {node!r}")
 
     def _range(self, node, sheet) -> list:
-        """A reference as a list of cell values, even a single cell."""
         _, ref_sheet, first, last = node
         r1, c1 = xl_cell_to_rowcol(first)
         r2, c2 = xl_cell_to_rowcol(last or first)

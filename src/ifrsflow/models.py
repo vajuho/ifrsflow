@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 
 
+# Downloaded data is missing or cannot be read
 class SourceDataError(RuntimeError):
-    """Downloaded data that is missing or cannot be read."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -24,3 +26,15 @@ class RawFiling:
     company_id: str
     source: str                          # e.g. "edgar", "esef"
     path: str                            # untouched raw payload
+
+
+@dataclass(frozen=True)
+class Fact:
+    filing_id: str
+    form: str
+    filed_date: date
+    tag: str
+    start: date | None  # None for instants (balances)
+    end: date  # inclusive
+    value: float
+    unit: str
