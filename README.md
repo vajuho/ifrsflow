@@ -135,7 +135,7 @@ Add `--help` to any command for its options.
 | Last 12 months | US companies with a quarterly report newer than the annual one: how the last twelve months (LTM) are calculated |
 | Ratios | Profitability, liquidity, leverage and growth |
 | Valuation | P/E, P/B, EV/EBITDA, yields and more, per year, and at the latest price with the newest figures. Years without a share price are folded |
-| DCF | Discounted cash flow, step by step: assumptions, 10-year forecast and value per share (not for banks and insurers) |
+| DCF | Discounted cash flow, step by step: assumptions, 10-year forecast and value per share (not for banks, insurers and brokers) |
 | Ratio definitions | The formula and meaning of each ratio, with the Finnish name and formula |
 | Market data | Share prices and exchange rates. Typing one here works at once, but is lost when the workbook is made again. If there is no latest price, type it in the prices file instead |
 | Sources | Report, filing date and tag of each figure, and notes |
@@ -167,8 +167,9 @@ Add `--help` to any command for its options.
 - **Profits at a peak.** P/E, Graham and DCF look good when profits are unusually high. The
   Summary warns if EPS is over twice its average of the last five fiscal years (Micron, 2026), or
   if its growth is counted from a weak year.
-- **Banks and insurers** work only partly. Debt and cash are their business, so net debt, EV,
-  free cash flow and the fair values are left out. P/E, P/B, ROE and dividends work.
+- **Banks, insurers and brokers** work only partly. Debt and cash are their business, so net debt,
+  EV, free cash flow and the fair values are left out, and the debt and cash shown can be only a
+  part. P/E, P/B, ROE and dividends work.
 - **Not every European company is available.** filings.xbrl.org lacks some countries and
   companies, such as SAP and Siemens. Some of those file with SEC, so try the US ticker.
 
